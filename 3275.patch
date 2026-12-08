@@ -1,0 +1,2049 @@
+From 98df3d80b9e7e910caacd3a59fbb02c387bfa4b9 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Wed, 2 Dec 2026 22:10:24 +0800
+Subject: [PATCH 1/4] Issue #3271 - Part 1: Avoid NaN percentage when
+ multiplying non-percent calc() values by infinity
+
+---
+ layout/style/nsRuleNode.cpp   | 4 ++--
+ layout/style/nsStyleCoord.cpp | 3 +++
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/layout/style/nsRuleNode.cpp b/layout/style/nsRuleNode.cpp
+index e35efad8db..e90ac93646 100644
+--- a/layout/style/nsRuleNode.cpp
++++ b/layout/style/nsRuleNode.cpp
+@@ -1002,7 +1002,7 @@ struct LengthPercentPairCalcOps : public css::NumbersAlreadyNormalizedOps
+     }
+ 
+     return result_type(NSCoordSaturatingMultiply(aValue2.mLength, aValue1),
+-                       aValue1 * aValue2.mPercent,
++                       aValue2.mHasPercent ? aValue1 * aValue2.mPercent : 0.0f,
+                        aValue2.mHasPercent);
+   }
+ 
+@@ -1034,7 +1034,7 @@ struct LengthPercentPairCalcOps : public css::NumbersAlreadyNormalizedOps
+       return result_type(node.forget());
+     }
+     return result_type(NSCoordSaturatingMultiply(aValue1.mLength, aValue2),
+-                       aValue1.mPercent * aValue2,
++                       aValue1.mHasPercent ? aValue1.mPercent * aValue2 : 0.0f,
+                        aValue1.mHasPercent);
+   }
+ 
+diff --git a/layout/style/nsStyleCoord.cpp b/layout/style/nsStyleCoord.cpp
+index d26e02438c..967538c46e 100644
+--- a/layout/style/nsStyleCoord.cpp
++++ b/layout/style/nsStyleCoord.cpp
+@@ -150,6 +150,9 @@ nsStyleCoord::Calc::Resolve(nscoord aPercentageBasis) const
+   if (mNode) {
+     return ResolveCalcNode(*mNode, aPercentageBasis);
+   }
++  if (!mHasPercent) {
++    return mLength;
++  }
+   return mLength + NSToCoordFloorClamped(aPercentageBasis * mPercent);
+ }
+ 
+-- 
+2.43.7
+
+
+From 42015272689f4f71d4bc97940cef1750d7fa6f52 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Wed, 2 Dec 2026 22:54:48 +0800
+Subject: [PATCH 2/4] Issue #3271 - Part 2: Add CSS Values 4 math function AST
+ and evaluation
+
+---
+ layout/style/CSSCalc.h         | 301 +++++++++++++++++++++++---
+ layout/style/CSSStyleSheet.cpp |  79 ++++++-
+ layout/style/nsCSSValue.cpp    |  41 ++++
+ layout/style/nsCSSValue.h      |  46 ++--
+ layout/style/nsRuleNode.cpp    | 375 ++++++++++++++++++++++++++++++++-
+ layout/style/nsStyleCoord.cpp  |  63 ++++++
+ layout/style/nsStyleCoord.h    |  11 +-
+ 7 files changed, 854 insertions(+), 62 deletions(-)
+
+diff --git a/layout/style/CSSCalc.h b/layout/style/CSSCalc.h
+index 0dd1c37dd3..13a4d906a6 100644
+--- a/layout/style/CSSCalc.h
++++ b/layout/style/CSSCalc.h
+@@ -7,6 +7,8 @@
+ #include "nsCSSValue.h"
+ #include "nsStyleCoord.h"
+ #include <algorithm>
++#include <cmath>
++#include <limits>
+ #include <math.h>
+ 
+ namespace mozilla {
+@@ -133,6 +135,50 @@ ComputeCalc(const typename CalcOps::input_type& aValue, CalcOps &aOps)
+       typename CalcOps::result_type max = ComputeCalc(arr->Item(2), aOps);
+       return aOps.MergeClamp(min, center, max);
+     }
++    case eCSSUnit_Calc_Abs: {
++      typename CalcOps::input_array_type *arr = aValue.GetArrayValue();
++      MOZ_ASSERT(arr->Count() == 1, "unexpected length");
++      return aOps.MergeAbs(ComputeCalc(arr->Item(0), aOps));
++    }
++    case eCSSUnit_Calc_Sign: {
++      typename CalcOps::input_array_type *arr = aValue.GetArrayValue();
++      MOZ_ASSERT(arr->Count() == 1, "unexpected length");
++      return aOps.MergeSign(ComputeCalc(arr->Item(0), aOps));
++    }
++    case eCSSUnit_Calc_Round_Nearest:
++    case eCSSUnit_Calc_Round_Up:
++    case eCSSUnit_Calc_Round_Down:
++    case eCSSUnit_Calc_Round_ToZero: {
++      typename CalcOps::input_array_type *arr = aValue.GetArrayValue();
++      MOZ_ASSERT(arr->Count() == 2, "unexpected length");
++      typename CalcOps::result_type a = ComputeCalc(arr->Item(0), aOps);
++      typename CalcOps::result_type b = ComputeCalc(arr->Item(1), aOps);
++      return aOps.MergeRound(CalcOps::GetUnit(aValue), a, b);
++    }
++    case eCSSUnit_Calc_Mod:
++    case eCSSUnit_Calc_Rem: {
++      typename CalcOps::input_array_type *arr = aValue.GetArrayValue();
++      MOZ_ASSERT(arr->Count() == 2, "unexpected length");
++      typename CalcOps::result_type a = ComputeCalc(arr->Item(0), aOps);
++      typename CalcOps::result_type b = ComputeCalc(arr->Item(1), aOps);
++      return aOps.MergeModRem(CalcOps::GetUnit(aValue), a, b);
++    }
++    case eCSSUnit_Calc_Hypot: {
++      typename CalcOps::input_array_type *arr = aValue.GetArrayValue();
++      MOZ_ASSERT(arr->Count() >= 1, "unexpected length");
++      AutoTArray<typename CalcOps::result_type, 4> values;
++      for (uint32_t i = 0; i < arr->Count(); ++i) {
++        values.AppendElement(ComputeCalc(arr->Item(i), aOps));
++      }
++      return aOps.MergeHypot(values);
++    }
++    case eCSSUnit_Calc_Atan2: {
++      typename CalcOps::input_array_type *arr = aValue.GetArrayValue();
++      MOZ_ASSERT(arr->Count() == 2, "unexpected length");
++      typename CalcOps::result_type y = ComputeCalc(arr->Item(0), aOps);
++      typename CalcOps::result_type x = ComputeCalc(arr->Item(1), aOps);
++      return aOps.MergeAtan2(y, x);
++    }
+     default: {
+       return aOps.ComputeLeafValue(aValue);
+     }
+@@ -214,6 +260,72 @@ struct BasicCoordCalcOps
+   {
+     return std::max(aMin, std::min(aCenter, aMax));
+   }
++
++  result_type
++  MergeAbs(result_type aValue)
++  {
++    return aValue < 0 ? -aValue : aValue;
++  }
++
++  result_type
++  MergeSign(result_type aValue)
++  {
++    return aValue > 0 ? 1 : (aValue < 0 ? -1 : 0);
++  }
++
++  result_type
++  MergeRound(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    if (aB == 0) {
++      return 0;
++    }
++    double step = std::abs(double(aB));
++    double q = double(aA) / step;
++    double r;
++    if (aCalcFunction == eCSSUnit_Calc_Round_Up) {
++      r = std::ceil(q) * step;
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_Down) {
++      r = std::floor(q) * step;
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_ToZero) {
++      r = std::trunc(q) * step;
++    } else {
++      r = std::floor(q + 0.5) * step;
++    }
++    return NSToCoordRoundWithClamp(float(r));
++  }
++
++  result_type
++  MergeModRem(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    if (aB == 0) {
++      return 0;
++    }
++    double a = double(aA);
++    double b = double(aB);
++    double r = (aCalcFunction == eCSSUnit_Calc_Mod)
++                 ? (a - std::floor(a / b) * b)
++                 : std::fmod(a, b);
++    return NSToCoordRoundWithClamp(float(r));
++  }
++
++  template <typename ArrayT>
++  result_type
++  MergeHypot(const ArrayT& aValues)
++  {
++    double sumSq = 0.0;
++    for (uint32_t i = 0; i < aValues.Length(); ++i) {
++      double v = double(aValues[i]);
++      sumSq += v * v;
++    }
++    return NSToCoordRoundWithClamp(float(std::sqrt(sumSq)));
++  }
++
++  result_type
++  MergeAtan2(result_type aY, result_type aX)
++  {
++    return NSToCoordRoundWithClamp(
++      float(std::atan2(double(aY), double(aX)) * (180.0 / M_PI)));
++  }
+ };
+ 
+ struct BasicFloatCalcOps
+@@ -267,8 +379,118 @@ struct BasicFloatCalcOps
+   result_type
+   MergeClamp(result_type aMin, result_type aCenter, result_type aMax)
+   {
++    if (std::isnan(aMin) || std::isnan(aCenter) || std::isnan(aMax)) {
++      return std::numeric_limits<float>::quiet_NaN();
++    }
+     return std::max(aMin, std::min(aCenter, aMax));
+   }
++
++  result_type
++  MergeAbs(result_type aValue)
++  {
++    return std::abs(aValue);
++  }
++
++  result_type
++  MergeSign(result_type aValue)
++  {
++    if (std::isnan(aValue)) {
++      return aValue;
++    }
++    if (aValue == 0.0f) {
++      return aValue;
++    }
++    return aValue > 0.0f ? 1.0f : -1.0f;
++  }
++
++  result_type
++  MergeRound(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    if (std::isnan(aA) || std::isnan(aB) || aB == 0.0f ||
++        (std::isinf(aA) && std::isinf(aB))) {
++      return std::numeric_limits<float>::quiet_NaN();
++    }
++    if (std::isinf(aA)) {
++      return aA;
++    }
++    if (std::isinf(aB)) {
++      bool neg = std::signbit(aA);
++      if (aCalcFunction == eCSSUnit_Calc_Round_Up) {
++        if (aA > 0.0f) {
++          return std::numeric_limits<float>::infinity();
++        }
++        return neg ? -0.0f : 0.0f;
++      }
++      if (aCalcFunction == eCSSUnit_Calc_Round_Down) {
++        if (aA < 0.0f) {
++          return -std::numeric_limits<float>::infinity();
++        }
++        return neg ? -0.0f : 0.0f;
++      }
++      return neg ? -0.0f : 0.0f;
++    }
++    double step = std::abs(double(aB));
++    double q = double(aA) / step;
++    double r;
++    if (aCalcFunction == eCSSUnit_Calc_Round_Up) {
++      r = std::ceil(q) * step;
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_Down) {
++      r = std::floor(q) * step;
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_ToZero) {
++      r = std::trunc(q) * step;
++    } else {
++      r = std::floor(q + 0.5) * step;
++    }
++    return float(r);
++  }
++
++  result_type
++  MergeModRem(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    if (std::isnan(aA) || std::isnan(aB) || aB == 0.0f || std::isinf(aA)) {
++      return std::numeric_limits<float>::quiet_NaN();
++    }
++    if (std::isinf(aB)) {
++      if (aCalcFunction == eCSSUnit_Calc_Mod &&
++          (std::signbit(aA) != std::signbit(aB))) {
++        return std::numeric_limits<float>::quiet_NaN();
++      }
++      return aA;
++    }
++    double a = double(aA);
++    double b = double(aB);
++    double r = (aCalcFunction == eCSSUnit_Calc_Mod)
++                 ? (a - std::floor(a / b) * b)
++                 : std::fmod(a, b);
++    return float(r);
++  }
++
++  template <typename ArrayT>
++  result_type
++  MergeHypot(const ArrayT& aValues)
++  {
++    double sumSq = 0.0;
++    for (uint32_t i = 0; i < aValues.Length(); ++i) {
++      if (std::isnan(aValues[i])) {
++        return std::numeric_limits<float>::quiet_NaN();
++      }
++      if (std::isinf(aValues[i])) {
++        return std::numeric_limits<float>::infinity();
++      }
++      double v = double(aValues[i]);
++      sumSq += v * v;
++    }
++    return float(std::sqrt(sumSq));
++  }
++
++  result_type
++  MergeAtan2(result_type aY, result_type aX)
++  {
++    if (std::isnan(aY) || std::isnan(aX)) {
++      return std::numeric_limits<float>::quiet_NaN();
++    }
++    return float(std::atan2(double(aY), double(aX)) * (180.0 / M_PI));
++  }
+ };
+ 
+ /**
+@@ -284,6 +506,27 @@ struct NumbersAlreadyNormalizedOps : public CSSValueInputCalcOps
+   }
+ };
+ 
++static inline bool
++IsCalcAdditiveUnit(nsCSSUnit aUnit)
++{
++  return aUnit == eCSSUnit_Calc_Plus ||
++         aUnit == eCSSUnit_Calc_Minus;
++}
++
++static inline bool
++IsCalcMultiplicativeUnit(nsCSSUnit aUnit)
++{
++  return aUnit == eCSSUnit_Calc_Times_L ||
++         aUnit == eCSSUnit_Calc_Times_R ||
++         aUnit == eCSSUnit_Calc_Divided;
++}
++
++static inline bool
++IsCalcMathFunctionUnit(nsCSSUnit aUnit)
++{
++  return aUnit >= eCSSUnit_Calc_Min && aUnit <= eCSSUnit_Calc_Atan2;
++}
++
+ /**
+  * SerializeCalc appends the serialization of aValue to a string.
+  *
+@@ -323,9 +566,7 @@ SerializeCalc(const typename CalcOps::input_type& aValue, CalcOps &aOps)
+     const typename CalcOps::input_array_type *array = aValue.GetArrayValue();
+     MOZ_ASSERT(array->Count() == 1, "unexpected length");
+     nsCSSUnit childUnit = CalcOps::GetUnit(array->Item(0));
+-    if (childUnit == eCSSUnit_Calc_Min ||
+-        childUnit == eCSSUnit_Calc_Max ||
+-        childUnit == eCSSUnit_Calc_Clamp) {
++    if (IsCalcMathFunctionUnit(childUnit)) {
+       SerializeCalcInternal(array->Item(0), aOps);
+       return;
+     }
+@@ -342,29 +583,6 @@ SerializeCalc(const typename CalcOps::input_type& aValue, CalcOps &aOps)
+   aOps.Append(")");
+ }
+ 
+-static inline bool
+-IsCalcAdditiveUnit(nsCSSUnit aUnit)
+-{
+-  return aUnit == eCSSUnit_Calc_Plus ||
+-         aUnit == eCSSUnit_Calc_Minus;
+-}
+-
+-static inline bool
+-IsCalcMultiplicativeUnit(nsCSSUnit aUnit)
+-{
+-  return aUnit == eCSSUnit_Calc_Times_L ||
+-         aUnit == eCSSUnit_Calc_Times_R ||
+-         aUnit == eCSSUnit_Calc_Divided;
+-}
+-
+-static inline bool
+-IsCalcMinMaxClampUnit(nsCSSUnit aUnit)
+-{
+-  return aUnit == eCSSUnit_Calc_Min ||
+-         aUnit == eCSSUnit_Calc_Max ||
+-         aUnit == eCSSUnit_Calc_Clamp;
+-}
+-
+ // Serialize a non-toplevel value in a calc() tree.  See big comment
+ // above.
+ template <class CalcOps>
+@@ -423,20 +641,35 @@ SerializeCalcInternal(const typename CalcOps::input_type& aValue, CalcOps &aOps)
+     if (needParens) {
+       aOps.Append(")");
+     }
+-  } else if (IsCalcMinMaxClampUnit(unit)) {
++  } else if (IsCalcMathFunctionUnit(unit)) {
+     const typename CalcOps::input_array_type *array = aValue.GetArrayValue();
+-    MOZ_ASSERT(unit != eCSSUnit_Calc_Clamp || array->Count() == 3,
+-               "unexpected length");
+-    MOZ_ASSERT(unit == eCSSUnit_Calc_Clamp || array->Count() >= 1,
+-               "unexpected length");
+-
+     if (unit == eCSSUnit_Calc_Min) {
+       aOps.Append("min(");
+     } else if (unit == eCSSUnit_Calc_Max) {
+       aOps.Append("max(");
+-    } else {
+-      MOZ_ASSERT(unit == eCSSUnit_Calc_Clamp, "unexpected unit");
++    } else if (unit == eCSSUnit_Calc_Clamp) {
+       aOps.Append("clamp(");
++    } else if (unit == eCSSUnit_Calc_Abs) {
++      aOps.Append("abs(");
++    } else if (unit == eCSSUnit_Calc_Sign) {
++      aOps.Append("sign(");
++    } else if (unit == eCSSUnit_Calc_Round_Nearest) {
++      aOps.Append("round(");
++    } else if (unit == eCSSUnit_Calc_Round_Up) {
++      aOps.Append("round(up, ");
++    } else if (unit == eCSSUnit_Calc_Round_Down) {
++      aOps.Append("round(down, ");
++    } else if (unit == eCSSUnit_Calc_Round_ToZero) {
++      aOps.Append("round(to-zero, ");
++    } else if (unit == eCSSUnit_Calc_Mod) {
++      aOps.Append("mod(");
++    } else if (unit == eCSSUnit_Calc_Rem) {
++      aOps.Append("rem(");
++    } else if (unit == eCSSUnit_Calc_Hypot) {
++      aOps.Append("hypot(");
++    } else {
++      MOZ_ASSERT(unit == eCSSUnit_Calc_Atan2, "unexpected unit");
++      aOps.Append("atan2(");
+     }
+ 
+     for (uint32_t i = 0; i < array->Count(); ++i) {
+diff --git a/layout/style/CSSStyleSheet.cpp b/layout/style/CSSStyleSheet.cpp
+index eee04ffed0..61f6dc7d7f 100644
+--- a/layout/style/CSSStyleSheet.cpp
++++ b/layout/style/CSSStyleSheet.cpp
+@@ -219,12 +219,18 @@ EvaluateMediaQueryTypedCalcLength(nsPresContext* aPresContext,
+ 
+     case eCSSUnit_Calc_Min:
+     case eCSSUnit_Calc_Max:
+-    case eCSSUnit_Calc_Clamp: {
++    case eCSSUnit_Calc_Clamp:
++    case eCSSUnit_Calc_Abs:
++    case eCSSUnit_Calc_Sign:
++    case eCSSUnit_Calc_Round_Nearest:
++    case eCSSUnit_Calc_Round_Up:
++    case eCSSUnit_Calc_Round_Down:
++    case eCSSUnit_Calc_Round_ToZero:
++    case eCSSUnit_Calc_Mod:
++    case eCSSUnit_Calc_Rem:
++    case eCSSUnit_Calc_Hypot: {
+       nsCSSValue::Array* array = aValue.GetArrayValue();
+-      MOZ_ASSERT(aValue.GetUnit() != eCSSUnit_Calc_Clamp ||
+-                 array->Count() == 3, "unexpected length");
+-      MOZ_ASSERT(aValue.GetUnit() == eCSSUnit_Calc_Clamp ||
+-                 array->Count() >= 1, "unexpected length");
++      MOZ_ASSERT(array->Count() >= 1, "unexpected length");
+ 
+       MediaQueryTypedCalcLengthResult result;
+       if (!EvaluateMediaQueryTypedCalcLength(aPresContext, array->Item(0),
+@@ -249,6 +255,69 @@ EvaluateMediaQueryTypedCalcLength(nsPresContext* aPresContext,
+         return true;
+       }
+ 
++      if (aValue.GetUnit() == eCSSUnit_Calc_Abs) {
++        aResult.mExponent = result.mExponent;
++        aResult.mValue = std::abs(result.mValue);
++        return true;
++      }
++
++      if (aValue.GetUnit() == eCSSUnit_Calc_Sign) {
++        aResult.mExponent = 0;
++        aResult.mValue = result.mValue > 0.0 ? 1.0 : (result.mValue < 0.0 ? -1.0 : 0.0);
++        return true;
++      }
++
++      if (aValue.GetUnit() == eCSSUnit_Calc_Round_Nearest ||
++          aValue.GetUnit() == eCSSUnit_Calc_Round_Up ||
++          aValue.GetUnit() == eCSSUnit_Calc_Round_Down ||
++          aValue.GetUnit() == eCSSUnit_Calc_Round_ToZero ||
++          aValue.GetUnit() == eCSSUnit_Calc_Mod ||
++          aValue.GetUnit() == eCSSUnit_Calc_Rem) {
++        MediaQueryTypedCalcLengthResult rhs;
++        if (!EvaluateMediaQueryTypedCalcLength(aPresContext, array->Item(1),
++                                               rhs) ||
++            result.mExponent != rhs.mExponent) {
++          return false;
++        }
++        aResult.mExponent = result.mExponent;
++        if (rhs.mValue == 0.0) {
++          aResult.mValue = std::numeric_limits<double>::quiet_NaN();
++        } else if (aValue.GetUnit() == eCSSUnit_Calc_Mod) {
++          aResult.mValue = result.mValue - std::floor(result.mValue / rhs.mValue) * rhs.mValue;
++        } else if (aValue.GetUnit() == eCSSUnit_Calc_Rem) {
++          aResult.mValue = std::fmod(result.mValue, rhs.mValue);
++        } else {
++          double step = std::abs(rhs.mValue);
++          double q = result.mValue / step;
++          if (aValue.GetUnit() == eCSSUnit_Calc_Round_Up) {
++            aResult.mValue = std::ceil(q) * step;
++          } else if (aValue.GetUnit() == eCSSUnit_Calc_Round_Down) {
++            aResult.mValue = std::floor(q) * step;
++          } else if (aValue.GetUnit() == eCSSUnit_Calc_Round_ToZero) {
++            aResult.mValue = std::trunc(q) * step;
++          } else {
++            aResult.mValue = std::floor(q + 0.5) * step;
++          }
++        }
++        return true;
++      }
++
++      if (aValue.GetUnit() == eCSSUnit_Calc_Hypot) {
++        double sumSq = result.mValue * result.mValue;
++        for (uint32_t i = 1; i < array->Count(); ++i) {
++          MediaQueryTypedCalcLengthResult item;
++          if (!EvaluateMediaQueryTypedCalcLength(aPresContext, array->Item(i),
++                                                 item) ||
++              item.mExponent != result.mExponent) {
++            return false;
++          }
++          sumSq += item.mValue * item.mValue;
++        }
++        aResult.mExponent = result.mExponent;
++        aResult.mValue = std::sqrt(sumSq);
++        return true;
++      }
++
+       for (uint32_t i = 1; i < array->Count(); ++i) {
+         MediaQueryTypedCalcLengthResult item;
+         if (!EvaluateMediaQueryTypedCalcLength(aPresContext, array->Item(i),
+diff --git a/layout/style/nsCSSValue.cpp b/layout/style/nsCSSValue.cpp
+index ec3f0ef2f8..78383c3e48 100644
+--- a/layout/style/nsCSSValue.cpp
++++ b/layout/style/nsCSSValue.cpp
+@@ -1079,8 +1079,29 @@ struct CSSValueSerializeCalcOps {
+   {
+     MOZ_ASSERT(aValue.GetUnit() == eCSSUnit_Percent ||
+                aValue.IsLengthUnit() ||
++               aValue.IsAngularUnit() ||
++               aValue.IsTimeUnit() ||
++               aValue.IsFrequencyUnit() ||
+                aValue.GetUnit() == eCSSUnit_Number,
+                "unexpected unit");
++    if (nsCSSValue::IsFloatUnit(aValue.GetUnit())) {
++      float val = aValue.GetFloatValue();
++      if (!std::isfinite(val)) {
++        if (std::isnan(val)) {
++          mResult.AppendLiteral("NaN");
++        } else if (val < 0.0f) {
++          mResult.AppendLiteral("-infinity");
++        } else {
++          mResult.AppendLiteral("infinity");
++        }
++        if (aValue.GetUnit() != eCSSUnit_Number) {
++          mResult.AppendLiteral(" * ");
++          nsCSSValue unitOne(1.0f, aValue.GetUnit());
++          unitOne.AppendToString(mProperty, mResult, mValueSerialization);
++        }
++        return;
++      }
++    }
+     aValue.AppendToString(mProperty, mResult, mValueSerialization);
+   }
+ 
+@@ -2337,6 +2358,16 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
+     case eCSSUnit_Calc_Min:     break;
+     case eCSSUnit_Calc_Max:     break;
+     case eCSSUnit_Calc_Clamp:   break;
++    case eCSSUnit_Calc_Abs:     break;
++    case eCSSUnit_Calc_Sign:    break;
++    case eCSSUnit_Calc_Round_Nearest: break;
++    case eCSSUnit_Calc_Round_Up:      break;
++    case eCSSUnit_Calc_Round_Down:    break;
++    case eCSSUnit_Calc_Round_ToZero:  break;
++    case eCSSUnit_Calc_Mod:     break;
++    case eCSSUnit_Calc_Rem:     break;
++    case eCSSUnit_Calc_Hypot:   break;
++    case eCSSUnit_Calc_Atan2:   break;
+     case eCSSUnit_Integer:      break;
+     case eCSSUnit_Enumerated:   break;
+     case eCSSUnit_EnumColor:             break;
+@@ -2479,6 +2510,16 @@ nsCSSValue::SizeOfExcludingThis(mozilla::MallocSizeOf aMallocSizeOf) const
+     case eCSSUnit_Calc_Min:
+     case eCSSUnit_Calc_Max:
+     case eCSSUnit_Calc_Clamp:
++    case eCSSUnit_Calc_Abs:
++    case eCSSUnit_Calc_Sign:
++    case eCSSUnit_Calc_Round_Nearest:
++    case eCSSUnit_Calc_Round_Up:
++    case eCSSUnit_Calc_Round_Down:
++    case eCSSUnit_Calc_Round_ToZero:
++    case eCSSUnit_Calc_Mod:
++    case eCSSUnit_Calc_Rem:
++    case eCSSUnit_Calc_Hypot:
++    case eCSSUnit_Calc_Atan2:
+       break;
+ 
+     // URL
+diff --git a/layout/style/nsCSSValue.h b/layout/style/nsCSSValue.h
+index 027d6bc394..7fd706f099 100644
+--- a/layout/style/nsCSSValue.h
++++ b/layout/style/nsCSSValue.h
+@@ -482,29 +482,39 @@ enum nsCSSUnit {
+   eCSSUnit_Calc_Min     = 36,     // (nsCSSValue::Array*) min() node
+   eCSSUnit_Calc_Max     = 37,     // (nsCSSValue::Array*) max() node
+   eCSSUnit_Calc_Clamp   = 38,     // (nsCSSValue::Array*) clamp() node
++  eCSSUnit_Calc_Abs     = 39,     // (nsCSSValue::Array*) abs() node
++  eCSSUnit_Calc_Sign    = 40,     // (nsCSSValue::Array*) sign() node
++  eCSSUnit_Calc_Round_Nearest = 41, // (nsCSSValue::Array*) round(nearest, a, b)
++  eCSSUnit_Calc_Round_Up      = 42, // (nsCSSValue::Array*) round(up, a, b)
++  eCSSUnit_Calc_Round_Down    = 43, // (nsCSSValue::Array*) round(down, a, b)
++  eCSSUnit_Calc_Round_ToZero  = 44, // (nsCSSValue::Array*) round(to-zero, a, b)
++  eCSSUnit_Calc_Mod     = 45,     // (nsCSSValue::Array*) mod(a, b) node
++  eCSSUnit_Calc_Rem     = 46,     // (nsCSSValue::Array*) rem(a, b) node
++  eCSSUnit_Calc_Hypot   = 47,     // (nsCSSValue::Array*) hypot(...) node
++  eCSSUnit_Calc_Atan2   = 48,     // (nsCSSValue::Array*) atan2(y, x) node
+ 
+-  eCSSUnit_URL          = 40,     // (nsCSSValue::URL*) value
+-  eCSSUnit_Image        = 41,     // (nsCSSValue::Image*) value
+-  eCSSUnit_Gradient     = 42,     // (nsCSSValueGradient*) value
+-  eCSSUnit_TokenStream  = 43,     // (nsCSSValueTokenStream*) value
+-  eCSSUnit_GridTemplateAreas   = 44,   // (GridTemplateAreasValue*)
++  eCSSUnit_URL          = 50,     // (nsCSSValue::URL*) value
++  eCSSUnit_Image        = 51,     // (nsCSSValue::Image*) value
++  eCSSUnit_Gradient     = 52,     // (nsCSSValueGradient*) value
++  eCSSUnit_TokenStream  = 53,     // (nsCSSValueTokenStream*) value
++  eCSSUnit_GridTemplateAreas   = 54,   // (GridTemplateAreasValue*)
+                                        // for grid-template-areas
+-  eCSSUnit_Revert       = 45,     // (SheetType) value is the current cascade origin
+-  eCSSUnit_RevertLayer  = 46,     // (int32_t) packed cascade layer rollback data
++  eCSSUnit_Revert       = 55,     // (SheetType) value is the current cascade origin
++  eCSSUnit_RevertLayer  = 56,     // (int32_t) packed cascade layer rollback data
+ 
+-  eCSSUnit_Pair         = 50,     // (nsCSSValuePair*) pair of values
+-  eCSSUnit_Triplet      = 51,     // (nsCSSValueTriplet*) triplet of values
+-  eCSSUnit_Rect         = 52,     // (nsCSSRect*) rectangle (four values)
+-  eCSSUnit_List         = 53,     // (nsCSSValueList*) list of values
+-  eCSSUnit_ListDep      = 54,     // (nsCSSValueList*) same as List
++  eCSSUnit_Pair         = 60,     // (nsCSSValuePair*) pair of values
++  eCSSUnit_Triplet      = 61,     // (nsCSSValueTriplet*) triplet of values
++  eCSSUnit_Rect         = 62,     // (nsCSSRect*) rectangle (four values)
++  eCSSUnit_List         = 63,     // (nsCSSValueList*) list of values
++  eCSSUnit_ListDep      = 64,     // (nsCSSValueList*) same as List
+                                   //   but does not own the list
+-  eCSSUnit_SharedList   = 55,     // (nsCSSValueSharedList*) same as list
++  eCSSUnit_SharedList   = 65,     // (nsCSSValueSharedList*) same as list
+                                   //   but reference counted and shared
+-  eCSSUnit_PairList     = 56,     // (nsCSSValuePairList*) list of value pairs
+-  eCSSUnit_PairListDep  = 57,     // (nsCSSValuePairList*) same as PairList
++  eCSSUnit_PairList     = 66,     // (nsCSSValuePairList*) list of value pairs
++  eCSSUnit_PairListDep  = 67,     // (nsCSSValuePairList*) same as PairList
+                                   //   but does not own the list
+ 
+-  eCSSUnit_FontFamilyList = 58,   // (FontFamilyList*) value
++  eCSSUnit_FontFamilyList = 68,   // (FontFamilyList*) value
+ 
+   eCSSUnit_Integer      = 70,     // (int) simple value
+   eCSSUnit_Enumerated   = 71,     // (int) value has enumerated meaning
+@@ -727,12 +737,12 @@ public:
+   bool      IsTimeUnit() const  
+     { return eCSSUnit_Seconds <= mUnit && mUnit <= eCSSUnit_Milliseconds; }
+   bool      IsCalcUnit() const
+-    { return eCSSUnit_Calc <= mUnit && mUnit <= eCSSUnit_Calc_Clamp; }
++    { return eCSSUnit_Calc <= mUnit && mUnit <= eCSSUnit_Calc_Atan2; }
+ 
+   bool      UnitHasStringValue() const
+     { return eCSSUnit_String <= mUnit && mUnit <= eCSSUnit_Element; }
+   bool      UnitHasArrayValue() const
+-    { return eCSSUnit_Array <= mUnit && mUnit <= eCSSUnit_Calc_Clamp; }
++    { return eCSSUnit_Array <= mUnit && mUnit <= eCSSUnit_Calc_Atan2; }
+ 
+   // Checks for the nsCSSValue being of a particular type of color unit:
+   //
+diff --git a/layout/style/nsRuleNode.cpp b/layout/style/nsRuleNode.cpp
+index e90ac93646..7802a0415e 100644
+--- a/layout/style/nsRuleNode.cpp
++++ b/layout/style/nsRuleNode.cpp
+@@ -926,6 +926,41 @@ nsRuleNode::CalcLengthWithInitialFont(nsPresContext* aPresContext,
+                         true, false, conditions);
+ }
+ 
++struct FloatLengthCalcOps : public css::CSSValueInputCalcOps,
++                            public css::BasicFloatCalcOps
++{
++  FloatLengthCalcOps(nsStyleContext* aContext,
++                     nsPresContext* aPresContext,
++                     RuleNodeCacheConditions& aConditions)
++    : mContext(aContext),
++      mPresContext(aPresContext),
++      mConditions(aConditions) {}
++
++  nsStyleContext* mContext;
++  nsPresContext* mPresContext;
++  RuleNodeCacheConditions& mConditions;
++
++  float ComputeNumber(const nsCSSValue& aValue)
++  {
++    return ComputeCalc(aValue, *this);
++  }
++
++  float ComputeLeafValue(const nsCSSValue& aValue)
++  {
++    if (aValue.GetUnit() == eCSSUnit_Number) {
++      return aValue.GetFloatValue();
++    }
++    if (aValue.IsLengthUnit()) {
++      return float(nsRuleNode::CalcLength(aValue, mContext,
++                                          mPresContext, mConditions));
++    }
++    if (aValue.GetUnit() == eCSSUnit_Percent) {
++      return aValue.GetPercentValue();
++    }
++    return 0.0f;
++  }
++};
++
+ struct LengthPercentPairCalcOps : public css::NumbersAlreadyNormalizedOps
+ {
+   typedef nsRuleNode::ComputedCalc result_type;
+@@ -943,6 +978,15 @@ struct LengthPercentPairCalcOps : public css::NumbersAlreadyNormalizedOps
+   RuleNodeCacheConditions& mConditions;
+   bool mHasPercent;
+ 
++  float ComputeNumber(const nsCSSValue& aValue)
++  {
++    if (aValue.GetUnit() == eCSSUnit_Number) {
++      return aValue.GetFloatValue();
++    }
++    FloatLengthCalcOps ops(mContext, mPresContext, mConditions);
++    return ComputeCalc(aValue, ops);
++  }
++
+   result_type ComputeLeafValue(const nsCSSValue& aValue)
+   {
+     if (aValue.GetUnit() == eCSSUnit_Percent) {
+@@ -1099,6 +1143,136 @@ struct LengthPercentPairCalcOps : public css::NumbersAlreadyNormalizedOps
+     return result_type(node.forget());
+   }
+ 
++  result_type
++  MergeAbs(result_type aValue)
++  {
++    if (!aValue.HasNode() && !aValue.mHasPercent) {
++      return result_type(aValue.mLength < 0 ? -aValue.mLength : aValue.mLength,
++                         0.0f, false);
++    }
++    RefPtr<nsStyleCoord::CalcNode> node =
++      nsStyleCoord::CalcNode::Create(nsStyleCoord::CalcNode::Type::Abs);
++    node->mChildren.AppendElement(aValue.ToCalcNode());
++    node->mHasPercent = node->HasPercent();
++    mHasPercent = mHasPercent || node->mHasPercent;
++    return result_type(node.forget());
++  }
++
++  result_type
++  MergeSign(result_type aValue)
++  {
++    if (!aValue.HasNode() && !aValue.mHasPercent) {
++      nscoord s = aValue.mLength > 0 ? 1 : (aValue.mLength < 0 ? -1 : 0);
++      return result_type(s, 0.0f, false);
++    }
++    RefPtr<nsStyleCoord::CalcNode> node =
++      nsStyleCoord::CalcNode::Create(nsStyleCoord::CalcNode::Type::Sign);
++    node->mChildren.AppendElement(aValue.ToCalcNode());
++    node->mHasPercent = node->HasPercent();
++    mHasPercent = mHasPercent || node->mHasPercent;
++    return result_type(node.forget());
++  }
++
++  result_type
++  MergeRound(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    if (!aA.HasNode() && !aB.HasNode() && !aA.mHasPercent && !aB.mHasPercent) {
++      if (aB.mLength == 0) {
++        return result_type(0, 0.0f, false);
++      }
++      double step = std::abs(double(aB.mLength));
++      double q = double(aA.mLength) / step;
++      double r;
++      if (aCalcFunction == eCSSUnit_Calc_Round_Up) {
++        r = std::ceil(q) * step;
++      } else if (aCalcFunction == eCSSUnit_Calc_Round_Down) {
++        r = std::floor(q) * step;
++      } else if (aCalcFunction == eCSSUnit_Calc_Round_ToZero) {
++        r = std::trunc(q) * step;
++      } else {
++        r = std::floor(q + 0.5) * step;
++      }
++      return result_type(NSToCoordRoundWithClamp(float(r)), 0.0f, false);
++    }
++    nsStyleCoord::CalcNode::Type type = nsStyleCoord::CalcNode::Type::RoundNearest;
++    if (aCalcFunction == eCSSUnit_Calc_Round_Up) {
++      type = nsStyleCoord::CalcNode::Type::RoundUp;
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_Down) {
++      type = nsStyleCoord::CalcNode::Type::RoundDown;
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_ToZero) {
++      type = nsStyleCoord::CalcNode::Type::RoundToZero;
++    }
++    RefPtr<nsStyleCoord::CalcNode> node = nsStyleCoord::CalcNode::Create(type);
++    node->mChildren.AppendElement(aA.ToCalcNode());
++    node->mChildren.AppendElement(aB.ToCalcNode());
++    node->mHasPercent = node->HasPercent();
++    mHasPercent = mHasPercent || node->mHasPercent;
++    return result_type(node.forget());
++  }
++
++  result_type
++  MergeModRem(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    if (!aA.HasNode() && !aB.HasNode() && !aA.mHasPercent && !aB.mHasPercent) {
++      if (aB.mLength == 0) {
++        return result_type(0, 0.0f, false);
++      }
++      double a = double(aA.mLength);
++      double b = double(aB.mLength);
++      double r = (aCalcFunction == eCSSUnit_Calc_Mod)
++                   ? (a - std::floor(a / b) * b)
++                   : std::fmod(a, b);
++      return result_type(NSToCoordRoundWithClamp(float(r)), 0.0f, false);
++    }
++    nsStyleCoord::CalcNode::Type type =
++      aCalcFunction == eCSSUnit_Calc_Mod ? nsStyleCoord::CalcNode::Type::Mod
++                                         : nsStyleCoord::CalcNode::Type::Rem;
++    RefPtr<nsStyleCoord::CalcNode> node = nsStyleCoord::CalcNode::Create(type);
++    node->mChildren.AppendElement(aA.ToCalcNode());
++    node->mChildren.AppendElement(aB.ToCalcNode());
++    node->mHasPercent = node->HasPercent();
++    mHasPercent = mHasPercent || node->mHasPercent;
++    return result_type(node.forget());
++  }
++
++  template <typename ArrayT>
++  result_type
++  MergeHypot(const ArrayT& aValues)
++  {
++    bool hasNodeOrPercent = false;
++    for (uint32_t i = 0; i < aValues.Length(); ++i) {
++      if (aValues[i].HasNode() || aValues[i].mHasPercent) {
++        hasNodeOrPercent = true;
++        break;
++      }
++    }
++    if (!hasNodeOrPercent) {
++      double sumSq = 0.0;
++      for (uint32_t i = 0; i < aValues.Length(); ++i) {
++        double v = double(aValues[i].mLength);
++        sumSq += v * v;
++      }
++      return result_type(NSToCoordRoundWithClamp(float(std::sqrt(sumSq))),
++                         0.0f, false);
++    }
++    RefPtr<nsStyleCoord::CalcNode> node =
++      nsStyleCoord::CalcNode::Create(nsStyleCoord::CalcNode::Type::Hypot);
++    for (uint32_t i = 0; i < aValues.Length(); ++i) {
++      node->mChildren.AppendElement(aValues[i].ToCalcNode());
++    }
++    node->mHasPercent = node->HasPercent();
++    mHasPercent = mHasPercent || node->mHasPercent;
++    return result_type(node.forget());
++  }
++
++  result_type
++  MergeAtan2(result_type aY, result_type aX)
++  {
++    double deg = std::atan2(double(aY.mLength), double(aX.mLength)) *
++                 (180.0 / M_PI);
++    return result_type(NSToCoordRoundWithClamp(float(deg)), 0.0f, false);
++  }
++
+ };
+ 
+ static void
+@@ -5487,6 +5661,93 @@ struct LengthNumberCalcOps : public css::NumbersAlreadyNormalizedOps
+     return result;
+   }
+ 
++  result_type
++  MergeAbs(result_type aValue)
++  {
++    LengthNumberCalcObj result;
++    result.mIsNumber = aValue.mIsNumber;
++    result.mValue = std::abs(aValue.mValue);
++    return result;
++  }
++
++  result_type
++  MergeSign(result_type aValue)
++  {
++    LengthNumberCalcObj result;
++    result.mIsNumber = true;
++    if (std::isnan(aValue.mValue) || aValue.mValue == 0.0f) {
++      result.mValue = aValue.mValue;
++    } else {
++      result.mValue = aValue.mValue > 0.0f ? 1.0f : -1.0f;
++    }
++    return result;
++  }
++
++  result_type
++  MergeRound(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    LengthNumberCalcObj result;
++    result.mIsNumber = aA.mIsNumber;
++    if (aB.mValue == 0.0f) {
++      result.mValue = 0.0f;
++      return result;
++    }
++    double step = std::abs(double(aB.mValue));
++    double q = double(aA.mValue) / step;
++    if (aCalcFunction == eCSSUnit_Calc_Round_Up) {
++      result.mValue = float(std::ceil(q) * step);
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_Down) {
++      result.mValue = float(std::floor(q) * step);
++    } else if (aCalcFunction == eCSSUnit_Calc_Round_ToZero) {
++      result.mValue = float(std::trunc(q) * step);
++    } else {
++      result.mValue = float(std::floor(q + 0.5) * step);
++    }
++    return result;
++  }
++
++  result_type
++  MergeModRem(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    LengthNumberCalcObj result;
++    result.mIsNumber = aA.mIsNumber;
++    if (aB.mValue == 0.0f) {
++      result.mValue = 0.0f;
++      return result;
++    }
++    double a = double(aA.mValue);
++    double b = double(aB.mValue);
++    result.mValue = float(aCalcFunction == eCSSUnit_Calc_Mod
++                            ? (a - std::floor(a / b) * b)
++                            : std::fmod(a, b));
++    return result;
++  }
++
++  template <typename ArrayT>
++  result_type
++  MergeHypot(const ArrayT& aValues)
++  {
++    LengthNumberCalcObj result;
++    result.mIsNumber = aValues[0].mIsNumber;
++    double sumSq = 0.0;
++    for (uint32_t i = 0; i < aValues.Length(); ++i) {
++      double v = double(aValues[i].mValue);
++      sumSq += v * v;
++    }
++    result.mValue = float(std::sqrt(sumSq));
++    return result;
++  }
++
++  result_type
++  MergeAtan2(result_type aY, result_type aX)
++  {
++    LengthNumberCalcObj result;
++    result.mIsNumber = true;
++    result.mValue = float(std::atan2(double(aY.mValue), double(aX.mValue)) *
++                          (180.0 / M_PI));
++    return result;
++  }
++
+   result_type ComputeLeafValue(const nsCSSValue& aValue)
+   {
+     LengthNumberCalcObj result;
+@@ -5554,8 +5815,14 @@ struct LengthPercentNumberCalcOps : public css::NumbersAlreadyNormalizedOps
+     MOZ_ASSERT(aCalcFunction == eCSSUnit_Calc_Times_L,
+                "unexpected unit");
+     result_type result;
+-    result.mLength = aValue1 * aValue2.mLength;
+-    result.mPercent = aValue1 * aValue2.mPercent;
++    result.mLength = (mozilla::IsInfinite(aValue1) && aValue2.mLength == 0.0f &&
++                      aValue2.mPercent != 0.0f)
++                       ? 0.0f
++                       : aValue1 * aValue2.mLength;
++    result.mPercent = (mozilla::IsInfinite(aValue1) && aValue2.mPercent == 0.0f &&
++                       aValue2.mLength != 0.0f)
++                        ? 0.0f
++                        : aValue1 * aValue2.mPercent;
+     result.mIsNumber = aValue2.mIsNumber;
+     return result;
+   }
+@@ -5571,8 +5838,14 @@ struct LengthPercentNumberCalcOps : public css::NumbersAlreadyNormalizedOps
+     if (aCalcFunction == eCSSUnit_Calc_Divided) {
+       aValue2 = 1.0f / aValue2;
+     }
+-    result.mLength = aValue1.mLength * aValue2;
+-    result.mPercent = aValue1.mPercent * aValue2;
++    result.mLength = (mozilla::IsInfinite(aValue2) && aValue1.mLength == 0.0f &&
++                      aValue1.mPercent != 0.0f)
++                       ? 0.0f
++                       : aValue1.mLength * aValue2;
++    result.mPercent = (mozilla::IsInfinite(aValue2) && aValue1.mPercent == 0.0f &&
++                       aValue1.mLength != 0.0f)
++                        ? 0.0f
++                        : aValue1.mPercent * aValue2;
+     result.mIsNumber = aValue1.mIsNumber;
+     return result;
+   }
+@@ -5609,6 +5882,100 @@ struct LengthPercentNumberCalcOps : public css::NumbersAlreadyNormalizedOps
+     return result;
+   }
+ 
++  result_type
++  MergeAbs(result_type aValue)
++  {
++    result_type result;
++    result.mIsNumber = aValue.mIsNumber;
++    result.mLength = std::abs(aValue.mLength);
++    result.mPercent = std::abs(aValue.mPercent);
++    return result;
++  }
++
++  result_type
++  MergeSign(result_type aValue)
++  {
++    result_type result;
++    result.mIsNumber = true;
++    float v = aValue.mLength != 0.0f ? aValue.mLength : aValue.mPercent;
++    result.mLength = std::isnan(v) || v == 0.0f ? v : (v > 0.0f ? 1.0f : -1.0f);
++    result.mPercent = 0.0f;
++    return result;
++  }
++
++  result_type
++  MergeRound(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    result_type result;
++    result.mIsNumber = aA.mIsNumber;
++    auto doRound = [&](float a, float b) -> float {
++      if (b == 0.0f) {
++        return 0.0f;
++      }
++      double step = std::abs(double(b));
++      double q = double(a) / step;
++      if (aCalcFunction == eCSSUnit_Calc_Round_Up) {
++        return float(std::ceil(q) * step);
++      }
++      if (aCalcFunction == eCSSUnit_Calc_Round_Down) {
++        return float(std::floor(q) * step);
++      }
++      if (aCalcFunction == eCSSUnit_Calc_Round_ToZero) {
++        return float(std::trunc(q) * step);
++      }
++      return float(std::floor(q + 0.5) * step);
++    };
++    result.mLength = doRound(aA.mLength, aB.mLength);
++    result.mPercent = doRound(aA.mPercent, aB.mPercent);
++    return result;
++  }
++
++  result_type
++  MergeModRem(nsCSSUnit aCalcFunction, result_type aA, result_type aB)
++  {
++    result_type result;
++    result.mIsNumber = aA.mIsNumber;
++    auto doModRem = [&](float a, float b) -> float {
++      if (b == 0.0f) {
++        return 0.0f;
++      }
++      return float(aCalcFunction == eCSSUnit_Calc_Mod
++                     ? (double(a) - std::floor(double(a) / double(b)) * double(b))
++                     : std::fmod(double(a), double(b)));
++    };
++    result.mLength = doModRem(aA.mLength, aB.mLength);
++    result.mPercent = doModRem(aA.mPercent, aB.mPercent);
++    return result;
++  }
++
++  template <typename ArrayT>
++  result_type
++  MergeHypot(const ArrayT& aValues)
++  {
++    result_type result;
++    result.mIsNumber = aValues[0].mIsNumber;
++    double sumLen = 0.0;
++    double sumPct = 0.0;
++    for (uint32_t i = 0; i < aValues.Length(); ++i) {
++      sumLen += double(aValues[i].mLength) * double(aValues[i].mLength);
++      sumPct += double(aValues[i].mPercent) * double(aValues[i].mPercent);
++    }
++    result.mLength = float(std::sqrt(sumLen));
++    result.mPercent = float(std::sqrt(sumPct));
++    return result;
++  }
++
++  result_type
++  MergeAtan2(result_type aY, result_type aX)
++  {
++    result_type result;
++    result.mIsNumber = true;
++    result.mLength = float(std::atan2(double(aY.mLength), double(aX.mLength)) *
++                           (180.0 / M_PI));
++    result.mPercent = 0.0f;
++    return result;
++  }
++
+   result_type
+   ComputeLeafValue(const nsCSSValue& aValue)
+   {
+diff --git a/layout/style/nsStyleCoord.cpp b/layout/style/nsStyleCoord.cpp
+index 967538c46e..08abc39621 100644
+--- a/layout/style/nsStyleCoord.cpp
++++ b/layout/style/nsStyleCoord.cpp
+@@ -138,6 +138,69 @@ ResolveCalcNode(const nsStyleCoord::CalcNode& aNode, nscoord aPercentageBasis)
+                                                aPercentageBasis),
+                                ResolveCalcNode(*aNode.mChildren[2],
+                                                aPercentageBasis)));
++    case Type::Abs: {
++      MOZ_ASSERT(aNode.mChildren.Length() == 1, "unexpected child count");
++      nscoord val = ResolveCalcNode(*aNode.mChildren[0], aPercentageBasis);
++      return val < 0 ? -val : val;
++    }
++    case Type::Sign: {
++      MOZ_ASSERT(aNode.mChildren.Length() == 1, "unexpected child count");
++      nscoord val = ResolveCalcNode(*aNode.mChildren[0], aPercentageBasis);
++      return val > 0 ? 1 : (val < 0 ? -1 : 0);
++    }
++    case Type::RoundNearest:
++    case Type::RoundUp:
++    case Type::RoundDown:
++    case Type::RoundToZero: {
++      MOZ_ASSERT(aNode.mChildren.Length() == 2, "unexpected child count");
++      double a = double(ResolveCalcNode(*aNode.mChildren[0], aPercentageBasis));
++      double b = double(ResolveCalcNode(*aNode.mChildren[1], aPercentageBasis));
++      if (b == 0.0) {
++        return 0;
++      }
++      double step = std::abs(b);
++      double q = a / step;
++      double rounded;
++      if (aNode.mType == Type::RoundUp) {
++        rounded = std::ceil(q) * step;
++      } else if (aNode.mType == Type::RoundDown) {
++        rounded = std::floor(q) * step;
++      } else if (aNode.mType == Type::RoundToZero) {
++        rounded = std::trunc(q) * step;
++      } else {
++        rounded = std::floor(q + 0.5) * step;
++      }
++      return NSToCoordRoundWithClamp(float(rounded));
++    }
++    case Type::Mod: {
++      MOZ_ASSERT(aNode.mChildren.Length() == 2, "unexpected child count");
++      double a = double(ResolveCalcNode(*aNode.mChildren[0], aPercentageBasis));
++      double b = double(ResolveCalcNode(*aNode.mChildren[1], aPercentageBasis));
++      if (b == 0.0) {
++        return 0;
++      }
++      double r = a - std::floor(a / b) * b;
++      return NSToCoordRoundWithClamp(float(r));
++    }
++    case Type::Rem: {
++      MOZ_ASSERT(aNode.mChildren.Length() == 2, "unexpected child count");
++      double a = double(ResolveCalcNode(*aNode.mChildren[0], aPercentageBasis));
++      double b = double(ResolveCalcNode(*aNode.mChildren[1], aPercentageBasis));
++      if (b == 0.0) {
++        return 0;
++      }
++      double r = std::fmod(a, b);
++      return NSToCoordRoundWithClamp(float(r));
++    }
++    case Type::Hypot: {
++      MOZ_ASSERT(!aNode.mChildren.IsEmpty(), "unexpected child count");
++      double sumSq = 0.0;
++      for (uint32_t i = 0; i < aNode.mChildren.Length(); ++i) {
++        double v = double(ResolveCalcNode(*aNode.mChildren[i], aPercentageBasis));
++        sumSq += v * v;
++      }
++      return NSToCoordRoundWithClamp(float(std::sqrt(sumSq)));
++    }
+   }
+ 
+   MOZ_ASSERT_UNREACHABLE("unexpected calc node type");
+diff --git a/layout/style/nsStyleCoord.h b/layout/style/nsStyleCoord.h
+index 748248a438..be1c848022 100644
+--- a/layout/style/nsStyleCoord.h
++++ b/layout/style/nsStyleCoord.h
+@@ -101,7 +101,16 @@ public:
+       Divide,
+       Min,
+       Max,
+-      Clamp
++      Clamp,
++      Abs,
++      Sign,
++      RoundNearest,
++      RoundUp,
++      RoundDown,
++      RoundToZero,
++      Mod,
++      Rem,
++      Hypot
+     };
+ 
+     static already_AddRefed<CalcNode> CreateLeaf(nscoord aLength,
+-- 
+2.43.7
+
+
+From b070047e62bf43235d18184c0bb71496ca043714 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Wed, 2 Dec 2026 23:00:11 +0800
+Subject: [PATCH 3/4] Issue #3271 - Part 3: Parse CSS Values 4 math functions,
+ constants, and clamp non-finite integer calc()
+
+---
+ layout/style/nsCSSParser.cpp | 592 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 551 insertions(+), 41 deletions(-)
+
+diff --git a/layout/style/nsCSSParser.cpp b/layout/style/nsCSSParser.cpp
+index 259efa2c53..da528b15d3 100644
+--- a/layout/style/nsCSSParser.cpp
++++ b/layout/style/nsCSSParser.cpp
+@@ -175,8 +175,7 @@ struct ReducePercentageCalcOps : ReduceNumberCalcOps
+ };
+ 
+ struct ReduceDimensionCalcOps : public mozilla::css::BasicFloatCalcOps,
+-                                public mozilla::css::CSSValueInputCalcOps,
+-                                public mozilla::css::NumbersAlreadyNormalizedOps
++                                public mozilla::css::CSSValueInputCalcOps
+ {
+   enum class DimensionType {
+     Angle,
+@@ -189,6 +188,12 @@ struct ReduceDimensionCalcOps : public mozilla::css::BasicFloatCalcOps,
+   {
+   }
+ 
++  float ComputeNumber(const nsCSSValue& aValue)
++  {
++    ReduceNumberCalcOps ops;
++    return mozilla::css::ComputeCalc(aValue, ops);
++  }
++
+   result_type ComputeLeafValue(const nsCSSValue& aValue)
+   {
+     switch (mDimensionType) {
+@@ -269,6 +274,16 @@ RoundFloatToCSSInteger(float aValue)
+ static bool
+ IsCalcSpecialNumberIdent(const nsAString& aIdent, float& aValue)
+ {
++  if (aIdent.LowerCaseEqualsLiteral("e")) {
++    aValue = float(M_E);
++    return true;
++  }
++
++  if (aIdent.LowerCaseEqualsLiteral("pi")) {
++    aValue = float(M_PI);
++    return true;
++  }
++
+   if (aIdent.LowerCaseEqualsLiteral("nan")) {
+     aValue = std::numeric_limits<float>::quiet_NaN();
+     return true;
+@@ -288,11 +303,28 @@ IsCalcSpecialNumberIdent(const nsAString& aIdent, float& aValue)
+ }
+ 
+ static bool
+-IsCalcNumberFunctionName(const nsAString& aIdent)
++IsCalcMathFunctionName(const nsAString& aIdent)
+ {
+   return aIdent.LowerCaseEqualsLiteral("min") ||
+          aIdent.LowerCaseEqualsLiteral("max") ||
+-         aIdent.LowerCaseEqualsLiteral("clamp");
++         aIdent.LowerCaseEqualsLiteral("clamp") ||
++         aIdent.LowerCaseEqualsLiteral("round") ||
++         aIdent.LowerCaseEqualsLiteral("mod") ||
++         aIdent.LowerCaseEqualsLiteral("rem") ||
++         aIdent.LowerCaseEqualsLiteral("sin") ||
++         aIdent.LowerCaseEqualsLiteral("cos") ||
++         aIdent.LowerCaseEqualsLiteral("tan") ||
++         aIdent.LowerCaseEqualsLiteral("asin") ||
++         aIdent.LowerCaseEqualsLiteral("acos") ||
++         aIdent.LowerCaseEqualsLiteral("atan") ||
++         aIdent.LowerCaseEqualsLiteral("atan2") ||
++         aIdent.LowerCaseEqualsLiteral("pow") ||
++         aIdent.LowerCaseEqualsLiteral("sqrt") ||
++         aIdent.LowerCaseEqualsLiteral("hypot") ||
++         aIdent.LowerCaseEqualsLiteral("log") ||
++         aIdent.LowerCaseEqualsLiteral("exp") ||
++         aIdent.LowerCaseEqualsLiteral("abs") ||
++         aIdent.LowerCaseEqualsLiteral("sign");
+ }
+ 
+ static void
+@@ -303,12 +335,6 @@ WrapCalcNumberValue(nsCSSValue& aValue, float aNumber)
+   aValue.SetArrayValue(arr, eCSSUnit_Calc);
+ }
+ 
+-static bool
+-IsFiniteCalcNumber(float aValue)
+-{
+-  return !std::isnan(aValue) && !std::isinf(aValue);
+-}
+-
+ static bool
+ GetCalcLengthTypedArithmeticExponent(const nsCSSValue& aValue,
+                                      int32_t& aExponent)
+@@ -354,12 +380,19 @@ GetCalcLengthTypedArithmeticExponent(const nsCSSValue& aValue,
+ 
+     case eCSSUnit_Calc_Min:
+     case eCSSUnit_Calc_Max:
+-    case eCSSUnit_Calc_Clamp: {
++    case eCSSUnit_Calc_Clamp:
++    case eCSSUnit_Calc_Abs:
++    case eCSSUnit_Calc_Sign:
++    case eCSSUnit_Calc_Round_Nearest:
++    case eCSSUnit_Calc_Round_Up:
++    case eCSSUnit_Calc_Round_Down:
++    case eCSSUnit_Calc_Round_ToZero:
++    case eCSSUnit_Calc_Mod:
++    case eCSSUnit_Calc_Rem:
++    case eCSSUnit_Calc_Hypot:
++    case eCSSUnit_Calc_Atan2: {
+       nsCSSValue::Array* array = aValue.GetArrayValue();
+-      MOZ_ASSERT(aValue.GetUnit() != eCSSUnit_Calc_Clamp ||
+-                 array->Count() == 3, "unexpected length");
+-      MOZ_ASSERT(aValue.GetUnit() == eCSSUnit_Calc_Clamp ||
+-                 array->Count() >= 1, "unexpected length");
++      MOZ_ASSERT(array->Count() >= 1, "unexpected length");
+ 
+       int32_t exponent;
+       if (!GetCalcLengthTypedArithmeticExponent(array->Item(0), exponent)) {
+@@ -373,7 +406,8 @@ GetCalcLengthTypedArithmeticExponent(const nsCSSValue& aValue,
+           return false;
+         }
+       }
+-      aExponent = exponent;
++      aExponent = (aValue.GetUnit() == eCSSUnit_Calc_Sign ||
++                   aValue.GetUnit() == eCSSUnit_Calc_Atan2) ? 0 : exponent;
+       return true;
+     }
+ 
+@@ -385,7 +419,7 @@ GetCalcLengthTypedArithmeticExponent(const nsCSSValue& aValue,
+       break;
+   }
+ 
+-  if (aValue.IsLengthUnit()) {
++  if (aValue.IsLengthUnit() || aValue.GetUnit() == eCSSUnit_Percent) {
+     aExponent = 1;
+     return true;
+   }
+@@ -408,10 +442,15 @@ NormalizeCalcForVariant(nsCSSValue& aValue,
+     float value = mozilla::css::ComputeCalc(aValue, ops);
+ 
+     if (aPropertyVariantMask & VARIANT_INTEGER) {
+-      if (!IsFiniteCalcNumber(value)) {
+-        return false;
++      int32_t intValue;
++      if (mozilla::IsNaN(value)) {
++        intValue = 0;
++      } else if (mozilla::IsInfinite(value)) {
++        intValue = value > 0.0f ? INT32_MAX : INT32_MIN;
++      } else {
++        intValue = RoundFloatToCSSInteger(value);
+       }
+-      aValue.SetIntValue(RoundFloatToCSSInteger(value), eCSSUnit_Integer);
++      aValue.SetIntValue(intValue, eCSSUnit_Integer);
+     } else if ((aPropertyVariantMask & VARIANT_OPACITY) &&
+                aSawSpecialNumericValues) {
+       WrapCalcNumberValue(aValue, value);
+@@ -1328,8 +1367,10 @@ protected:
+                                          uint32_t& aVariantMask,
+                                          bool *aHadFinalWS);
+   bool ParseCalcTerm(nsCSSValue& aValue, uint32_t& aVariantMask);
+-  bool ParseCalcMinMaxClampFunction(nsCSSValue& aValue,
++  bool ParseCalcMathFunction(nsCSSValue& aValue,
+                                     uint32_t& aVariantMask);
++  inline bool ParseCalcAngleOrNumberRadians(double& aOutRad);
++  inline bool TryParseCalcNone();
+   bool ParseCalcNumberExpressionValue(float& aValue);
+   bool ParseCalcNumberFunction(nsCSSValue& aValue, uint32_t& aVariantMask);
+   bool RequireWhitespace();
+@@ -14619,7 +14660,7 @@ CSSParserImpl::IsCalcFunctionToken(const nsCSSToken& aToken) const
+   return aToken.mType == eCSSToken_Function &&
+          (aToken.mIdent.LowerCaseEqualsLiteral("calc") ||
+           aToken.mIdent.LowerCaseEqualsLiteral("-moz-calc") ||
+-          IsCalcNumberFunctionName(aToken.mIdent));
++          IsCalcMathFunctionName(aToken.mIdent));
+ }
+ 
+ // Parse one item of the background shorthand property.
+@@ -15944,6 +15985,62 @@ CSSParserImpl::ParseBorderColors(nsCSSPropertyID aProperty)
+ }
+ 
+ // Parse the top level of a calc() expression.
++struct AbsolutePxCalcOps : public mozilla::css::CSSValueInputCalcOps,
++                           public mozilla::css::BasicFloatCalcOps
++{
++  float ComputeNumber(const nsCSSValue& aValue)
++  {
++    return mozilla::css::ComputeCalc(aValue, *this);
++  }
++
++  float ComputeLeafValue(const nsCSSValue& aValue)
++  {
++    if (aValue.GetUnit() == eCSSUnit_Number) {
++      return aValue.GetFloatValue();
++    }
++    MOZ_ASSERT(aValue.IsPixelLengthUnit() || aValue.IsFixedLengthUnit(),
++               "expected absolute length");
++    return nsPresContext::AppUnitsToFloatCSSPixels(aValue.GetPixelLength());
++  }
++};
++
++static bool
++IsAbsoluteLengthCalcTree(const nsCSSValue& aValue, bool& aSawLength)
++{
++  nsCSSUnit unit = aValue.GetUnit();
++  if (unit == eCSSUnit_Number) {
++    return true;
++  }
++  if (aValue.IsPixelLengthUnit() || aValue.IsFixedLengthUnit()) {
++    aSawLength = true;
++    return true;
++  }
++  if (aValue.IsCalcUnit()) {
++    nsCSSValue::Array* arr = aValue.GetArrayValue();
++    for (uint32_t i = 0; i < arr->Count(); ++i) {
++      if (!IsAbsoluteLengthCalcTree(arr->Item(i), aSawLength)) {
++        return false;
++      }
++    }
++    return true;
++  }
++  return false;
++}
++
++static void
++TrySimplifyAbsoluteLengthCalc(nsCSSValue& aValue)
++{
++  bool sawLength = false;
++  if (!IsAbsoluteLengthCalcTree(aValue, sawLength) || !sawLength) {
++    return;
++  }
++  AbsolutePxCalcOps ops;
++  float px = mozilla::css::ComputeCalc(aValue, ops);
++  if (std::isfinite(px)) {
++    aValue.SetFloatValue(px, eCSSUnit_Pixel);
++  }
++}
++
+ bool
+ CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
+                          uint32_t* aResultVariantMask,
+@@ -15957,6 +16054,11 @@ CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
+ 
+   bool oldUnitlessLengthQuirk = mUnitlessLengthQuirk;
+   bool oldCalcHasSpecialNumericValues = mCalcHasSpecialNumericValues;
++  AutoRestore<bool> restoreTypedArithmetic(mCalcAllowsTypedArithmetic);
++  if ((aVariantMask & VARIANT_LENGTH) &&
++      !(aVariantMask & (VARIANT_ANGLE | VARIANT_TIME | VARIANT_FREQUENCY))) {
++    mCalcAllowsTypedArithmetic = true;
++  }
+   mUnitlessLengthQuirk = false;
+   mCalcHasSpecialNumericValues = false;
+ 
+@@ -15968,9 +16070,9 @@ CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
+ 
+     const bool isMinMaxClamp =
+       mToken.mType == eCSSToken_Function &&
+-      IsCalcNumberFunctionName(mToken.mIdent);
++      IsCalcMathFunctionName(mToken.mIdent);
+     if (isMinMaxClamp) {
+-      if (!ParseCalcMinMaxClampFunction(arr->Item(0), resultVariantMask)) {
++      if (!ParseCalcMathFunction(arr->Item(0), resultVariantMask)) {
+         break;
+       }
+     } else if (!ParseCalcAdditiveExpression(arr->Item(0), resultVariantMask)) {
+@@ -16000,6 +16102,11 @@ CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
+       break;
+     }
+ 
++    if ((resultVariantMask & VARIANT_LENGTH) &&
++        !(resultVariantMask & (VARIANT_ANGLE | VARIANT_TIME | VARIANT_FREQUENCY))) {
++      TrySimplifyAbsoluteLengthCalc(arr->Item(0));
++    }
++
+     aValue.SetArrayValue(arr, eCSSUnit_Calc);
+     if (aResultVariantMask) {
+       *aResultVariantMask = resultVariantMask;
+@@ -16139,10 +16246,15 @@ CSSParserImpl::ParseCalcMultiplicativeExpression(nsCSSValue& aValue,
+     }
+     nsCSSUnit unit;
+     if (mToken.IsSymbol('*')) {
+-      unit = allowTypedArithmetic
+-               ? eCSSUnit_Calc_Times_R
+-               : (gotValue ? eCSSUnit_Calc_Times_R
+-                           : eCSSUnit_Calc_Times_L);
++      if (allowTypedArithmetic) {
++        int32_t lhsExponent;
++        unit = (GetCalcLengthTypedArithmeticExponent(aValue, lhsExponent) &&
++                lhsExponent == 0)
++                 ? eCSSUnit_Calc_Times_L
++                 : eCSSUnit_Calc_Times_R;
++      } else {
++        unit = gotValue ? eCSSUnit_Calc_Times_R : eCSSUnit_Calc_Times_L;
++      }
+       afterDivision = false;
+     } else if (mToken.IsSymbol('/')) {
+       unit = eCSSUnit_Calc_Divided;
+@@ -16209,8 +16321,8 @@ CSSParserImpl::ParseCalcTerm(nsCSSValue& aValue, uint32_t& aVariantMask)
+   if (!GetToken(true))
+     return false;
+   if (mToken.mType == eCSSToken_Function &&
+-      IsCalcNumberFunctionName(mToken.mIdent)) {
+-    if (!ParseCalcMinMaxClampFunction(aValue, aVariantMask)) {
++      IsCalcMathFunctionName(mToken.mIdent)) {
++    if (!ParseCalcMathFunction(aValue, aVariantMask)) {
+       SkipUntil(')');
+       return false;
+     }
+@@ -16261,23 +16373,423 @@ CSSParserImpl::ParseCalcTerm(nsCSSValue& aValue, uint32_t& aVariantMask)
+   return true;
+ }
+ 
++inline bool
++CSSParserImpl::ParseCalcAngleOrNumberRadians(double& aOutRad)
++{
++  nsCSSValue expr;
++  uint32_t mask = VARIANT_NUMBER | VARIANT_ANGLE;
++  if (!ParseCalcAdditiveExpression(expr, mask)) {
++    return false;
++  }
++  if (mask == VARIANT_NUMBER) {
++    ReduceNumberCalcOps ops;
++    aOutRad = double(mozilla::css::ComputeCalc(expr, ops));
++    return true;
++  }
++  if (mask == VARIANT_ANGLE) {
++    ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Angle);
++    aOutRad = double(mozilla::css::ComputeCalc(expr, ops)) * (M_PI / 180.0);
++    return true;
++  }
++  return false;
++}
++
++inline bool
++CSSParserImpl::TryParseCalcNone()
++{
++  if (!GetToken(true)) {
++    return false;
++  }
++  if (mToken.mType == eCSSToken_Ident &&
++      mToken.mIdent.LowerCaseEqualsLiteral("none")) {
++    return true;
++  }
++  UngetToken();
++  return false;
++}
++
+ bool
+-CSSParserImpl::ParseCalcMinMaxClampFunction(nsCSSValue& aValue,
++CSSParserImpl::ParseCalcMathFunction(nsCSSValue& aValue,
+                                             uint32_t& aVariantMask)
+ {
+   MOZ_ASSERT(mToken.mType == eCSSToken_Function, "expected function token");
+-  MOZ_ASSERT(IsCalcNumberFunctionName(mToken.mIdent),
++  MOZ_ASSERT(IsCalcMathFunctionName(mToken.mIdent),
+              "unexpected calc() math function");
+ 
++  nsAutoString funcName(mToken.mIdent);
++  constexpr double kRadToDeg = 180.0 / M_PI;
++
++  // Trig functions returning <number>: sin(), cos(), tan()
++  if (funcName.LowerCaseEqualsLiteral("sin") ||
++      funcName.LowerCaseEqualsLiteral("cos") ||
++      funcName.LowerCaseEqualsLiteral("tan")) {
++    if (!(aVariantMask & VARIANT_NUMBER)) {
++      return false;
++    }
++    double rad;
++    if (!ParseCalcAngleOrNumberRadians(rad) || !ExpectSymbol(')', true)) {
++      return false;
++    }
++    double res;
++    if (std::isnan(rad) || std::isinf(rad)) {
++      res = std::numeric_limits<double>::quiet_NaN();
++    } else if (funcName.LowerCaseEqualsLiteral("sin")) {
++      res = std::sin(rad);
++    } else if (funcName.LowerCaseEqualsLiteral("cos")) {
++      res = std::cos(rad);
++    } else {
++      res = std::tan(rad);
++    }
++    aValue.SetFloatValue(float(res), eCSSUnit_Number);
++    aVariantMask = VARIANT_NUMBER;
++    return true;
++  }
++
++  // Inverse trig functions returning <angle>: asin(), acos(), atan()
++  if (funcName.LowerCaseEqualsLiteral("asin") ||
++      funcName.LowerCaseEqualsLiteral("acos") ||
++      funcName.LowerCaseEqualsLiteral("atan")) {
++    if (!(aVariantMask & VARIANT_ANGLE)) {
++      return false;
++    }
++    float arg;
++    if (!ParseCalcNumberExpressionValue(arg) || !ExpectSymbol(')', true)) {
++      return false;
++    }
++    double deg;
++    if (std::isnan(arg)) {
++      deg = std::numeric_limits<double>::quiet_NaN();
++    } else if (funcName.LowerCaseEqualsLiteral("asin")) {
++      deg = (arg < -1.0f || arg > 1.0f)
++              ? std::numeric_limits<double>::quiet_NaN()
++              : std::asin(double(arg)) * kRadToDeg;
++    } else if (funcName.LowerCaseEqualsLiteral("acos")) {
++      deg = (arg < -1.0f || arg > 1.0f)
++              ? std::numeric_limits<double>::quiet_NaN()
++              : std::acos(double(arg)) * kRadToDeg;
++    } else {
++      deg = std::atan(double(arg)) * kRadToDeg;
++    }
++    aValue.SetFloatValue(float(deg), eCSSUnit_Degree);
++    aVariantMask = VARIANT_ANGLE;
++    return true;
++  }
++
++  // atan2(Y, X) returning <angle>
++  if (funcName.LowerCaseEqualsLiteral("atan2")) {
++    if (!(aVariantMask & VARIANT_ANGLE)) {
++      return false;
++    }
++    nsCSSValue exprY, exprX;
++    uint32_t allowedMask = VARIANT_NUMBER | VARIANT_PERCENT | VARIANT_LENGTH |
++                           VARIANT_ANGLE | VARIANT_TIME | VARIANT_FREQUENCY;
++    uint32_t maskY = allowedMask;
++    uint32_t maskX = allowedMask;
++    if (!ParseCalcAdditiveExpression(exprY, maskY) ||
++        !ExpectSymbol(',', true) ||
++        !ParseCalcAdditiveExpression(exprX, maskX) ||
++        !ExpectSymbol(')', true) ||
++        maskY != maskX) {
++      return false;
++    }
++    if (maskY == VARIANT_LENGTH || maskY == (VARIANT_LENGTH | VARIANT_PERCENT)) {
++      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
++      array->Item(0) = exprY;
++      array->Item(1) = exprX;
++      aValue.SetArrayValue(array, eCSSUnit_Calc_Atan2);
++      aVariantMask = VARIANT_ANGLE;
++      return true;
++    }
++    double y = 0.0;
++    double x = 0.0;
++    if (maskY == VARIANT_NUMBER) {
++      ReduceNumberCalcOps ops;
++      y = double(mozilla::css::ComputeCalc(exprY, ops));
++      x = double(mozilla::css::ComputeCalc(exprX, ops));
++    } else if (maskY == VARIANT_PERCENT) {
++      ReducePercentageCalcOps ops;
++      y = double(mozilla::css::ComputeCalc(exprY, ops));
++      x = double(mozilla::css::ComputeCalc(exprX, ops));
++    } else if (maskY == VARIANT_ANGLE) {
++      ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Angle);
++      y = double(mozilla::css::ComputeCalc(exprY, ops));
++      x = double(mozilla::css::ComputeCalc(exprX, ops));
++    } else if (maskY == VARIANT_TIME) {
++      ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Time);
++      y = double(mozilla::css::ComputeCalc(exprY, ops));
++      x = double(mozilla::css::ComputeCalc(exprX, ops));
++    } else if (maskY == VARIANT_FREQUENCY) {
++      ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Frequency);
++      y = double(mozilla::css::ComputeCalc(exprY, ops));
++      x = double(mozilla::css::ComputeCalc(exprX, ops));
++    } else {
++      return false;
++    }
++    double deg = (std::isnan(y) || std::isnan(x))
++                   ? std::numeric_limits<double>::quiet_NaN()
++                   : std::atan2(y, x) * kRadToDeg;
++    aValue.SetFloatValue(float(deg), eCSSUnit_Degree);
++    aVariantMask = VARIANT_ANGLE;
++    return true;
++  }
++
++  // Exponential functions returning <number>: pow(), sqrt(), log(), exp()
++  if (funcName.LowerCaseEqualsLiteral("pow")) {
++    if (!(aVariantMask & VARIANT_NUMBER)) {
++      return false;
++    }
++    float a, b;
++    if (!ParseCalcNumberExpressionValue(a) ||
++        !ExpectSymbol(',', true) ||
++        !ParseCalcNumberExpressionValue(b) ||
++        !ExpectSymbol(')', true)) {
++      return false;
++    }
++    double res = (std::isnan(a) || std::isnan(b))
++                   ? std::numeric_limits<double>::quiet_NaN()
++                   : std::pow(double(a), double(b));
++    aValue.SetFloatValue(float(res), eCSSUnit_Number);
++    aVariantMask = VARIANT_NUMBER;
++    return true;
++  }
++
++  if (funcName.LowerCaseEqualsLiteral("sqrt")) {
++    if (!(aVariantMask & VARIANT_NUMBER)) {
++      return false;
++    }
++    float a;
++    if (!ParseCalcNumberExpressionValue(a) || !ExpectSymbol(')', true)) {
++      return false;
++    }
++    double res = (std::isnan(a) || a < 0.0f)
++                   ? std::numeric_limits<double>::quiet_NaN()
++                   : std::sqrt(double(a));
++    aValue.SetFloatValue(float(res), eCSSUnit_Number);
++    aVariantMask = VARIANT_NUMBER;
++    return true;
++  }
++
++  if (funcName.LowerCaseEqualsLiteral("exp")) {
++    if (!(aVariantMask & VARIANT_NUMBER)) {
++      return false;
++    }
++    float a;
++    if (!ParseCalcNumberExpressionValue(a) || !ExpectSymbol(')', true)) {
++      return false;
++    }
++    double res = std::isnan(a)
++                   ? std::numeric_limits<double>::quiet_NaN()
++                   : std::exp(double(a));
++    aValue.SetFloatValue(float(res), eCSSUnit_Number);
++    aVariantMask = VARIANT_NUMBER;
++    return true;
++  }
++
++  if (funcName.LowerCaseEqualsLiteral("log")) {
++    if (!(aVariantMask & VARIANT_NUMBER)) {
++      return false;
++    }
++    float a;
++    if (!ParseCalcNumberExpressionValue(a)) {
++      return false;
++    }
++    double res;
++    if (ExpectSymbol(',', true)) {
++      float b;
++      if (!ParseCalcNumberExpressionValue(b) || !ExpectSymbol(')', true)) {
++        return false;
++      }
++      if (std::isnan(a) || std::isnan(b) || a < 0.0f || b <= 0.0f || b == 1.0f) {
++        res = std::numeric_limits<double>::quiet_NaN();
++      } else {
++        res = std::log(double(a)) / std::log(double(b));
++      }
++    } else {
++      if (!ExpectSymbol(')', true)) {
++        return false;
++      }
++      res = (std::isnan(a) || a < 0.0f)
++              ? std::numeric_limits<double>::quiet_NaN()
++              : std::log(double(a));
++    }
++    aValue.SetFloatValue(float(res), eCSSUnit_Number);
++    aVariantMask = VARIANT_NUMBER;
++    return true;
++  }
++
++  // abs(A) and sign(A)
++  if (funcName.LowerCaseEqualsLiteral("abs") ||
++      funcName.LowerCaseEqualsLiteral("sign")) {
++    const bool isSign = funcName.LowerCaseEqualsLiteral("sign");
++    if (isSign && !(aVariantMask & VARIANT_NUMBER)) {
++      return false;
++    }
++    nsCSSValue arg;
++    uint32_t argMask = isSign ? (VARIANT_LPN | VARIANT_ANGLE | VARIANT_TIME)
++                              : aVariantMask;
++    if (!ParseCalcAdditiveExpression(arg, argMask) || !ExpectSymbol(')', true)) {
++      return false;
++    }
++    RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(1);
++    array->Item(0) = arg;
++    aValue.SetArrayValue(array, isSign ? eCSSUnit_Calc_Sign : eCSSUnit_Calc_Abs);
++    aVariantMask = isSign ? VARIANT_NUMBER : argMask;
++    return true;
++  }
++
++  // round(<rounding-strategy>?, A, B?)
++  if (funcName.LowerCaseEqualsLiteral("round")) {
++    nsCSSUnit roundUnit = eCSSUnit_Calc_Round_Nearest;
++    if (GetToken(true)) {
++      if (mToken.mType == eCSSToken_Ident &&
++          (mToken.mIdent.LowerCaseEqualsLiteral("nearest") ||
++           mToken.mIdent.LowerCaseEqualsLiteral("up") ||
++           mToken.mIdent.LowerCaseEqualsLiteral("down") ||
++           mToken.mIdent.LowerCaseEqualsLiteral("to-zero"))) {
++        if (mToken.mIdent.LowerCaseEqualsLiteral("up")) {
++          roundUnit = eCSSUnit_Calc_Round_Up;
++        } else if (mToken.mIdent.LowerCaseEqualsLiteral("down")) {
++          roundUnit = eCSSUnit_Calc_Round_Down;
++        } else if (mToken.mIdent.LowerCaseEqualsLiteral("to-zero")) {
++          roundUnit = eCSSUnit_Calc_Round_ToZero;
++        }
++        if (!ExpectSymbol(',', true)) {
++          return false;
++        }
++      } else {
++        UngetToken();
++      }
++    }
++
++    nsCSSValue argA;
++    uint32_t maskA = aVariantMask;
++    if (!ParseCalcAdditiveExpression(argA, maskA)) {
++      return false;
++    }
++
++    nsCSSValue argB;
++    uint32_t mergedMask = maskA;
++    if (ExpectSymbol(',', true)) {
++      uint32_t maskB = aVariantMask;
++      if (!ParseCalcAdditiveExpression(argB, maskB) ||
++          !MergeCalcFunctionVariantMask(mergedMask, maskB)) {
++        return false;
++      }
++    } else if (maskA == VARIANT_NUMBER) {
++      argB.SetFloatValue(1.0f, eCSSUnit_Number);
++    } else {
++      return false;
++    }
++
++    if (!ExpectSymbol(')', true)) {
++      return false;
++    }
++
++    RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
++    array->Item(0) = argA;
++    array->Item(1) = argB;
++    aValue.SetArrayValue(array, roundUnit);
++    aVariantMask = mergedMask;
++    return true;
++  }
++
++  // mod(A, B) and rem(A, B)
++  if (funcName.LowerCaseEqualsLiteral("mod") ||
++      funcName.LowerCaseEqualsLiteral("rem")) {
++    nsCSSUnit modUnit = funcName.LowerCaseEqualsLiteral("mod")
++                          ? eCSSUnit_Calc_Mod
++                          : eCSSUnit_Calc_Rem;
++    nsCSSValue argA, argB;
++    uint32_t maskA = aVariantMask;
++    uint32_t maskB = aVariantMask;
++    if (!ParseCalcAdditiveExpression(argA, maskA) ||
++        !ExpectSymbol(',', true) ||
++        !ParseCalcAdditiveExpression(argB, maskB) ||
++        !ExpectSymbol(')', true)) {
++      return false;
++    }
++    uint32_t mergedMask = maskA;
++    if (!MergeCalcFunctionVariantMask(mergedMask, maskB)) {
++      return false;
++    }
++    RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
++    array->Item(0) = argA;
++    array->Item(1) = argB;
++    aValue.SetArrayValue(array, modUnit);
++    aVariantMask = mergedMask;
++    return true;
++  }
++
++  // clamp(MIN | none, VAL, MAX | none)
++  if (funcName.LowerCaseEqualsLiteral("clamp")) {
++    bool minIsNone = TryParseCalcNone();
++    nsCSSValue minArg;
++    uint32_t mergedMask = 0;
++    if (!minIsNone) {
++      uint32_t minMask = aVariantMask;
++      if (!ParseCalcAdditiveExpression(minArg, minMask) ||
++          !MergeCalcFunctionVariantMask(mergedMask, minMask)) {
++        return false;
++      }
++    }
++    if (!ExpectSymbol(',', true)) {
++      return false;
++    }
++
++    nsCSSValue valArg;
++    uint32_t valMask = aVariantMask;
++    if (!ParseCalcAdditiveExpression(valArg, valMask) ||
++        !MergeCalcFunctionVariantMask(mergedMask, valMask) ||
++        !ExpectSymbol(',', true)) {
++      return false;
++    }
++
++    bool maxIsNone = TryParseCalcNone();
++    nsCSSValue maxArg;
++    if (!maxIsNone) {
++      uint32_t maxMask = aVariantMask;
++      if (!ParseCalcAdditiveExpression(maxArg, maxMask) ||
++          !MergeCalcFunctionVariantMask(mergedMask, maxMask)) {
++        return false;
++      }
++    }
++    if (!ExpectSymbol(')', true)) {
++      return false;
++    }
++
++    if (minIsNone && maxIsNone) {
++      aValue = valArg;
++    } else if (minIsNone) {
++      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
++      array->Item(0) = valArg;
++      array->Item(1) = maxArg;
++      aValue.SetArrayValue(array, eCSSUnit_Calc_Min);
++    } else if (maxIsNone) {
++      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
++      array->Item(0) = minArg;
++      array->Item(1) = valArg;
++      aValue.SetArrayValue(array, eCSSUnit_Calc_Max);
++    } else {
++      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(3);
++      array->Item(0) = minArg;
++      array->Item(1) = valArg;
++      array->Item(2) = maxArg;
++      aValue.SetArrayValue(array, eCSSUnit_Calc_Clamp);
++    }
++    aVariantMask = mergedMask;
++    return true;
++  }
++
++  // min(), max(), hypot()
+   nsCSSUnit unit;
+-  if (mToken.mIdent.LowerCaseEqualsLiteral("min")) {
++  if (funcName.LowerCaseEqualsLiteral("min")) {
+     unit = eCSSUnit_Calc_Min;
+-  } else if (mToken.mIdent.LowerCaseEqualsLiteral("max")) {
++  } else if (funcName.LowerCaseEqualsLiteral("max")) {
+     unit = eCSSUnit_Calc_Max;
+   } else {
+-    MOZ_ASSERT(mToken.mIdent.LowerCaseEqualsLiteral("clamp"),
++    MOZ_ASSERT(funcName.LowerCaseEqualsLiteral("hypot"),
+                "unexpected calc() math function");
+-    unit = eCSSUnit_Calc_Clamp;
++    unit = eCSSUnit_Calc_Hypot;
+   }
+ 
+   AutoTArray<nsCSSValue, 4> arguments;
+@@ -16298,13 +16810,11 @@ CSSParserImpl::ParseCalcMinMaxClampFunction(nsCSSValue& aValue,
+   }
+ 
+   const uint32_t argumentCount = arguments.Length();
+-  if ((unit == eCSSUnit_Calc_Clamp && argumentCount != 3) ||
+-      (unit != eCSSUnit_Calc_Clamp && argumentCount == 0) ||
+-      !ExpectSymbol(')', true)) {
++  if (argumentCount == 0 || !ExpectSymbol(')', true)) {
+     return false;
+   }
+ 
+-  if (unit != eCSSUnit_Calc_Clamp && argumentCount == 1) {
++  if (unit != eCSSUnit_Calc_Hypot && argumentCount == 1) {
+     aValue = arguments[0];
+   } else {
+     RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(argumentCount);
+@@ -16338,7 +16848,7 @@ CSSParserImpl::ParseCalcNumberFunction(nsCSSValue& aValue,
+                                        uint32_t& aVariantMask)
+ {
+   MOZ_ASSERT(mToken.mType == eCSSToken_Function, "expected function token");
+-  MOZ_ASSERT(IsCalcNumberFunctionName(mToken.mIdent),
++  MOZ_ASSERT(IsCalcMathFunctionName(mToken.mIdent),
+              "unexpected calc() number function");
+ 
+   float result;
+-- 
+2.43.7
+
+
+From 4de5eeb9e5c3396d566d48eb60dea636667a6439 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Wed, 2 Dec 2026 23:00:32 +0800
+Subject: [PATCH 4/4] Issue #3271 - Part 4: Add CSS Values 4 math functions
+ test page
+
+---
+ .../border-radius/math-functions-test.html    | 53 +++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+ create mode 100644 layout/reftests/border-radius/math-functions-test.html
+
+diff --git a/layout/reftests/border-radius/math-functions-test.html b/layout/reftests/border-radius/math-functions-test.html
+new file mode 100644
+index 0000000000..4d6dfd0b50
+--- /dev/null
++++ b/layout/reftests/border-radius/math-functions-test.html
+@@ -0,0 +1,53 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>CSS Values 4 Math Functions Test</title>
++<style>
++  body { font-family: sans-serif; font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
++  .box { border: 1px solid #888; padding: 6px; }
++  .bar { height: 16px; background: steelblue; margin: 4px 0; }
++</style>
++
++<div class="box" data-prop="width" data-style="width: calc(20px + 30px * 2)">calc(20px + 30px * 2) → 80px</div>
++<div class="box" data-prop="width" data-style="width: min(120px, 60px, 90px)">min(120px, 60px, 90px) → 60px</div>
++<div class="box" data-prop="width" data-style="width: max(40px, 90px, 60px)">max(40px, 90px, 60px) → 90px</div>
++<div class="box" data-prop="width" data-style="width: clamp(50px, 80px, 100px)">clamp(50px, 80px, 100px) → 80px</div>
++<div class="box" data-prop="width" data-style="width: clamp(100px, 80px, 50px)">clamp(100px, 80px, 50px) → 100px</div>
++<div class="box" data-prop="width" data-style="width: clamp(none, 80px, 50px)">clamp(none, 80px, 50px) → 50px</div>
++<div class="box" data-prop="width" data-style="width: clamp(100px, 80px, none)">clamp(100px, 80px, none) → 100px</div>
++<div class="box" data-prop="width" data-style="width: clamp(none, 80px, none)">clamp(none, 80px, none) → 80px</div>
++<div class="box" data-prop="width" data-style="width: calc(sin(90deg) * 100px)">sin(90deg) * 100px → 100px</div>
++<div class="box" data-prop="width" data-style="width: calc(cos(0deg) * 100px)">cos(0deg) * 100px → 100px</div>
++<div class="box" data-prop="width" data-style="width: calc(tan(45deg) * 100px)">tan(45deg) * 100px → 100px</div>
++<div class="box" data-prop="width" data-style="width: calc(pow(2, 6) * 1px)">pow(2, 6) * 1px → 64px</div>
++<div class="box" data-prop="width" data-style="width: calc(sqrt(100) * 10px)">sqrt(100) * 10px → 100px</div>
++<div class="box" data-prop="width" data-style="width: hypot(30px, 40px)">hypot(30px, 40px) → 50px</div>
++<div class="box" data-prop="width" data-style="width: calc(log(100, 10) * 50px)">log(100, 10) * 50px → 100px</div>
++<div class="box" data-prop="width" data-style="width: calc(exp(0) * 50px)">exp(0) * 50px → 50px</div>
++<div class="box" data-prop="width" data-style="width: abs(-75px)">abs(-75px) → 75px</div>
++<div class="box" data-prop="width" data-style="width: calc(sign(-10px) * -60px)">sign(-10px) * -60px → 60px</div>
++<div class="box" data-prop="width" data-style="width: round(nearest, 53px, 10px)">round(nearest, 53px, 10px) → 50px</div>
++<div class="box" data-prop="width" data-style="width: round(up, 51px, 10px)">round(up, 51px, 10px) → 60px</div>
++<div class="box" data-prop="width" data-style="width: round(down, 59px, 10px)">round(down, 59px, 10px) → 50px</div>
++<div class="box" data-prop="width" data-style="width: round(to-zero, -59px, 10px)">round(to-zero, -59px, 10px) → 0px</div>
++<div class="box" data-prop="width" data-style="width: mod(18px, 5px)">mod(18px, 5px) → 3px</div>
++<div class="box" data-prop="width" data-style="width: rem(18px, 5px)">rem(18px, 5px) → 3px</div>
++<div class="box" data-prop="width" data-style="width: calc(pi * 10px)">pi * 10px → ~31.4px</div>
++<div class="box" data-prop="width" data-style="width: calc(e * 10px)">e * 10px → ~27.2px</div>
++<div class="box" data-prop="transform" data-style="width: 40px; transform: rotate(asin(1))">rotate(asin(1)) → 90deg</div>
++<div class="box" data-prop="transform" data-style="width: 40px; transform: rotate(acos(0))">rotate(acos(0)) → 90deg</div>
++<div class="box" data-prop="transform" data-style="width: 40px; transform: rotate(atan(1))">rotate(atan(1)) → 45deg</div>
++<div class="box" data-prop="transform" data-style="width: 40px; transform: rotate(atan2(1, 1))">rotate(atan2(1, 1)) → 45deg</div>
++<div class="box" data-prop="zIndex" data-style="position: relative; z-index: calc(infinity)">z-index: calc(infinity) → 2147483647</div>
++<div class="box" data-prop="zIndex" data-style="position: relative; z-index: calc(NaN)">z-index: calc(NaN) → 0</div>
++
++<script>
++  for (const box of document.querySelectorAll(".box")) {
++    const bar = document.createElement("div");
++    bar.className = "bar";
++    bar.setAttribute("style", box.dataset.style);
++    box.appendChild(bar);
++    const out = document.createElement("code");
++    out.textContent = getComputedStyle(bar)[box.dataset.prop];
++    box.appendChild(out);
++  }
++</script>
+-- 
+2.43.7
+

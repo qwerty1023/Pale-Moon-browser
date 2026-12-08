@@ -1,0 +1,1125 @@
+From 288ccddf2b2ac1085ce3bc025720614af39d1193 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Sat, 5 Dec 2026 15:29:03 +0800
+Subject: [PATCH 1/5] Issue #3277 - Part 1: Implement CSS color-scheme property
+
+---
+ layout/style/nsCSSKeywordList.h               |  1 +
+ layout/style/nsCSSParser.cpp                  | 80 +++++++++++++++++++
+ layout/style/nsCSSPropList.h                  | 10 +++
+ layout/style/nsComputedDOMStyle.cpp           | 42 ++++++++++
+ layout/style/nsComputedDOMStyle.h             |  1 +
+ layout/style/nsComputedDOMStylePropertyList.h |  1 +
+ layout/style/nsRuleNode.cpp                   |  6 ++
+ layout/style/nsStyleConsts.h                  |  7 ++
+ layout/style/nsStyleStruct.cpp                |  5 ++
+ layout/style/nsStyleStruct.h                  |  1 +
+ 10 files changed, 154 insertions(+)
+
+diff --git a/layout/style/nsCSSKeywordList.h b/layout/style/nsCSSKeywordList.h
+index fd0a37d6a4..a60b93e550 100644
+--- a/layout/style/nsCSSKeywordList.h
++++ b/layout/style/nsCSSKeywordList.h
+@@ -435,6 +435,7 @@ CSS_KEY(nw-resize, nw_resize)
+ CSS_KEY(nwse-resize, nwse_resize)
+ CSS_KEY(oblique, oblique)
+ CSS_KEY(oldstyle-nums, oldstyle_nums)
++CSS_KEY(only, only)
+ CSS_KEY(opacity, opacity)
+ CSS_KEY(open, open)
+ CSS_KEY(open-quote, open_quote)
+diff --git a/layout/style/nsCSSParser.cpp b/layout/style/nsCSSParser.cpp
+index 259efa2c53..3a8c9ffcb2 100644
+--- a/layout/style/nsCSSParser.cpp
++++ b/layout/style/nsCSSParser.cpp
+@@ -1414,6 +1414,7 @@ protected:
+   bool ParseAlignJustifySelf(nsCSSPropertyID aPropID);
+   // parsing 'align/justify-content' from the css-align spec
+   bool ParseAlignJustifyContent(nsCSSPropertyID aPropID);
++  bool ParseColorScheme();
+   bool ParsePlaceContent();
+   bool ParsePlaceItems();
+   bool ParsePlaceSelf();
+@@ -13924,10 +13925,89 @@ CSSParserImpl::ParseProperty(nsCSSPropertyID aPropID)
+   return result;
+ }
+ 
++bool
++CSSParserImpl::ParseColorScheme()
++{
++  nsCSSValue val;
++  if (ParseVariant(val, VARIANT_INHERIT, nullptr) == CSSParseResult::Ok) {
++    if (!ExpectEndProperty()) {
++      return false;
++    }
++    AppendValue(eCSSProperty_color_scheme, val);
++    return true;
++  }
++
++  uint8_t scheme = NS_STYLE_COLOR_SCHEME_NORMAL;
++  bool sawNormal = false;
++  bool sawOnly = false;
++  bool onlyAfter = false;
++  uint32_t itemCount = 0;
++
++  while (GetToken(true)) {
++    if (mToken.mType != eCSSToken_Ident) {
++      UngetToken();
++      break;
++    }
++    if (mToken.mIdent.LowerCaseEqualsLiteral("normal")) {
++      if (sawNormal || sawOnly || itemCount > 0) {
++        return false;
++      }
++      sawNormal = true;
++      break;
++    }
++    if (mToken.mIdent.LowerCaseEqualsLiteral("only")) {
++      if (sawOnly) {
++        return false;
++      }
++      sawOnly = true;
++      if (itemCount > 0) {
++        onlyAfter = true;
++      }
++      continue;
++    }
++    if (onlyAfter) {
++      return false;
++    }
++    if (mToken.mIdent.LowerCaseEqualsLiteral("inherit") ||
++        mToken.mIdent.LowerCaseEqualsLiteral("initial") ||
++        mToken.mIdent.LowerCaseEqualsLiteral("unset") ||
++        mToken.mIdent.LowerCaseEqualsLiteral("revert") ||
++        mToken.mIdent.LowerCaseEqualsLiteral("revert-layer") ||
++        mToken.mIdent.LowerCaseEqualsLiteral("default")) {
++      return false;
++    }
++    if (mToken.mIdent.LowerCaseEqualsLiteral("light")) {
++      scheme |= NS_STYLE_COLOR_SCHEME_LIGHT;
++    } else if (mToken.mIdent.LowerCaseEqualsLiteral("dark")) {
++      if (!(scheme & NS_STYLE_COLOR_SCHEME_LIGHT) &&
++          !(scheme & NS_STYLE_COLOR_SCHEME_DARK)) {
++        scheme |= NS_STYLE_COLOR_SCHEME_DARK_FIRST;
++      }
++      scheme |= NS_STYLE_COLOR_SCHEME_DARK;
++    }
++    ++itemCount;
++  }
++
++  if (!sawNormal && itemCount == 0) {
++    return false;
++  }
++  if (!ExpectEndProperty()) {
++    return false;
++  }
++  if (!sawNormal && sawOnly) {
++    scheme |= NS_STYLE_COLOR_SCHEME_ONLY;
++  }
++  val.SetIntValue(int32_t(scheme), eCSSUnit_Enumerated);
++  AppendValue(eCSSProperty_color_scheme, val);
++  return true;
++}
++
+ bool
+ CSSParserImpl::ParsePropertyByFunction(nsCSSPropertyID aPropID)
+ {
+   switch (aPropID) {  // handle shorthand or multiple properties
++  case eCSSProperty_color_scheme:
++    return ParseColorScheme();
+   case eCSSProperty_place_content:
+     return ParsePlaceContent();
+   case eCSSProperty_place_items:
+diff --git a/layout/style/nsCSSPropList.h b/layout/style/nsCSSPropList.h
+index f8d954fe73..32a3248845 100644
+--- a/layout/style/nsCSSPropList.h
++++ b/layout/style/nsCSSPropList.h
+@@ -1544,6 +1544,16 @@ CSS_PROP_VISIBILITY(
+     kColorAdjustKTable,
+     CSS_PROP_NO_OFFSET,
+     eStyleAnimType_Discrete)
++CSS_PROP_VISIBILITY(
++    color-scheme,
++    color_scheme,
++    ColorScheme,
++    CSS_PROPERTY_PARSE_FUNCTION,
++    "",
++    0,
++    nullptr,
++    CSS_PROP_NO_OFFSET,
++    eStyleAnimType_Discrete)
+ CSS_PROP_SVG(
+     color-interpolation,
+     color_interpolation,
+diff --git a/layout/style/nsComputedDOMStyle.cpp b/layout/style/nsComputedDOMStyle.cpp
+index 33db27d446..398a004aed 100644
+--- a/layout/style/nsComputedDOMStyle.cpp
++++ b/layout/style/nsComputedDOMStyle.cpp
+@@ -1109,6 +1109,48 @@ nsComputedDOMStyle::DoGetColorAdjust()
+   return val.forget();
+ }
+ 
++already_AddRefed<CSSValue>
++nsComputedDOMStyle::DoGetColorScheme()
++{
++  uint8_t scheme = StyleVisibility()->mColorScheme;
++  RefPtr<nsROCSSPrimitiveValue> val = new nsROCSSPrimitiveValue;
++  if (scheme == NS_STYLE_COLOR_SCHEME_NORMAL) {
++    val->SetIdent(eCSSKeyword_normal);
++    return val.forget();
++  }
++
++  nsAutoString result;
++  bool hasLight = (scheme & NS_STYLE_COLOR_SCHEME_LIGHT) != 0;
++  bool hasDark = (scheme & NS_STYLE_COLOR_SCHEME_DARK) != 0;
++  bool darkFirst = (scheme & NS_STYLE_COLOR_SCHEME_DARK_FIRST) != 0;
++  if (hasLight && hasDark) {
++    if (darkFirst) {
++      result.AssignLiteral("dark light");
++    } else {
++      result.AssignLiteral("light dark");
++    }
++  } else if (hasLight) {
++    result.AssignLiteral("light");
++  } else if (hasDark) {
++    result.AssignLiteral("dark");
++  }
++
++  if ((scheme & NS_STYLE_COLOR_SCHEME_ONLY) != 0) {
++    if (!result.IsEmpty()) {
++      result.AppendLiteral(" only");
++    } else {
++      result.AssignLiteral("only");
++    }
++  }
++
++  if (result.IsEmpty()) {
++    val->SetIdent(eCSSKeyword_normal);
++  } else {
++    val->SetString(result);
++  }
++  return val.forget();
++}
++
+ already_AddRefed<CSSValue>
+ nsComputedDOMStyle::DoGetOpacity()
+ {
+diff --git a/layout/style/nsComputedDOMStyle.h b/layout/style/nsComputedDOMStyle.h
+index d7205a3477..870f412ca9 100644
+--- a/layout/style/nsComputedDOMStyle.h
++++ b/layout/style/nsComputedDOMStyle.h
+@@ -441,6 +441,7 @@ private:
+ 
+   /* Visibility properties */
+   already_AddRefed<CSSValue> DoGetColorAdjust();
++  already_AddRefed<CSSValue> DoGetColorScheme();
+   already_AddRefed<CSSValue> DoGetOpacity();
+   already_AddRefed<CSSValue> DoGetPointerEvents();
+   already_AddRefed<CSSValue> DoGetVisibility();
+diff --git a/layout/style/nsComputedDOMStylePropertyList.h b/layout/style/nsComputedDOMStylePropertyList.h
+index 8ce855ace2..78c1d17b78 100644
+--- a/layout/style/nsComputedDOMStylePropertyList.h
++++ b/layout/style/nsComputedDOMStylePropertyList.h
+@@ -107,6 +107,7 @@ COMPUTED_STYLE_PROP(clear,                         Clear)
+ COMPUTED_STYLE_PROP(clip,                          Clip)
+ COMPUTED_STYLE_PROP(color,                         Color)
+ COMPUTED_STYLE_PROP(color_adjust,                  ColorAdjust)
++COMPUTED_STYLE_PROP(color_scheme,                  ColorScheme)
+ COMPUTED_STYLE_PROP(column_count,                  ColumnCount)
+ COMPUTED_STYLE_PROP(column_fill,                   ColumnFill)
+ COMPUTED_STYLE_PROP(column_gap,                    ColumnGap)
+diff --git a/layout/style/nsRuleNode.cpp b/layout/style/nsRuleNode.cpp
+index e35efad8db..5d0abd1212 100644
+--- a/layout/style/nsRuleNode.cpp
++++ b/layout/style/nsRuleNode.cpp
+@@ -7821,6 +7821,12 @@ nsRuleNode::ComputeVisibilityData(void* aStartStruct,
+            parentVisibility->mColorAdjust,
+            NS_STYLE_COLOR_ADJUST_ECONOMY);
+ 
++  SetValue(*aRuleData->ValueForColorScheme(), visibility->mColorScheme,
++           conditions,
++           SETVAL_ENUMERATED | SETVAL_UNSET_INHERIT,
++           parentVisibility->mColorScheme,
++           NS_STYLE_COLOR_SCHEME_NORMAL);
++
+   COMPUTE_END_INHERITED(Visibility, visibility)
+ }
+ 
+diff --git a/layout/style/nsStyleConsts.h b/layout/style/nsStyleConsts.h
+index 09f319e7e5..561e9a183e 100644
+--- a/layout/style/nsStyleConsts.h
++++ b/layout/style/nsStyleConsts.h
+@@ -1281,6 +1281,13 @@ enum class StyleDisplay : uint8_t {
+ #define NS_STYLE_PREFERS_COLOR_SCHEME_LIGHT     0
+ #define NS_STYLE_PREFERS_COLOR_SCHEME_DARK      1
+ 
++// color-scheme (bitmask)
++#define NS_STYLE_COLOR_SCHEME_NORMAL            0
++#define NS_STYLE_COLOR_SCHEME_LIGHT             (1 << 0)
++#define NS_STYLE_COLOR_SCHEME_DARK              (1 << 1)
++#define NS_STYLE_COLOR_SCHEME_ONLY              (1 << 2)
++#define NS_STYLE_COLOR_SCHEME_DARK_FIRST        (1 << 3)
++
+ // prefers-reduced-motion
+ #define NS_STYLE_PREFERS_FULL_MOTION            0
+ #define NS_STYLE_PREFERS_REDUCED_MOTION         1
+diff --git a/layout/style/nsStyleStruct.cpp b/layout/style/nsStyleStruct.cpp
+index 34d950a807..a06db6310f 100644
+--- a/layout/style/nsStyleStruct.cpp
++++ b/layout/style/nsStyleStruct.cpp
+@@ -3406,6 +3406,7 @@ nsStyleVisibility::nsStyleVisibility(nsPresContext* aContext)
+   , mWritingMode(NS_STYLE_WRITING_MODE_HORIZONTAL_TB)
+   , mTextOrientation(NS_STYLE_TEXT_ORIENTATION_MIXED)
+   , mColorAdjust(NS_STYLE_COLOR_ADJUST_ECONOMY)
++  , mColorScheme(NS_STYLE_COLOR_SCHEME_NORMAL)
+ {
+   MOZ_COUNT_CTOR(nsStyleVisibility);
+ }
+@@ -3418,6 +3419,7 @@ nsStyleVisibility::nsStyleVisibility(const nsStyleVisibility& aSource)
+   , mWritingMode(aSource.mWritingMode)
+   , mTextOrientation(aSource.mTextOrientation)
+   , mColorAdjust(aSource.mColorAdjust)
++  , mColorScheme(aSource.mColorScheme)
+ {
+   MOZ_COUNT_CTOR(nsStyleVisibility);
+ }
+@@ -3455,6 +3457,9 @@ nsStyleVisibility::CalcDifference(const nsStyleVisibility& aNewData) const
+       // color-adjust only affects media where dynamic changes can't happen.
+       hint |= nsChangeHint_NeutralChange;
+     }
++    if (mColorScheme != aNewData.mColorScheme) {
++      hint |= nsChangeHint_RepaintFrame;
++    }
+   }
+   return hint;
+ }
+diff --git a/layout/style/nsStyleStruct.h b/layout/style/nsStyleStruct.h
+index df8342f31a..1a08b2a102 100644
+--- a/layout/style/nsStyleStruct.h
++++ b/layout/style/nsStyleStruct.h
+@@ -2276,6 +2276,7 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleVisibility
+   uint8_t mWritingMode;                // [inherited] see nsStyleConsts.h
+   uint8_t mTextOrientation;            // [inherited] see nsStyleConsts.h
+   uint8_t mColorAdjust;                // [inherited] see nsStyleConsts.h
++  uint8_t mColorScheme;                // [inherited] see nsStyleConsts.h NS_STYLE_COLOR_SCHEME_*
+ 
+   bool IsVisible() const {
+     return (mVisible == NS_STYLE_VISIBILITY_VISIBLE);
+-- 
+2.43.7
+
+
+From 2e5da372d9ca76cd5fd2865a5b6cce1589d1f455 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Sat, 5 Dec 2026 15:29:09 +0800
+Subject: [PATCH 2/5] Issue #3277 - Part 2: Support <meta name="color-scheme">
+
+---
+ dom/base/nsDocument.cpp      |   1 +
+ dom/base/nsIDocument.h       |  11 ++++
+ dom/html/HTMLMetaElement.cpp | 100 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 112 insertions(+)
+
+diff --git a/dom/base/nsDocument.cpp b/dom/base/nsDocument.cpp
+index 05df4a34d6..038c1d1ede 100644
+--- a/dom/base/nsDocument.cpp
++++ b/dom/base/nsDocument.cpp
+@@ -1245,6 +1245,7 @@ nsIDocument::nsIDocument()
+     DocumentOrShadowRoot(this),
+     mReferrerPolicySet(false),
+     mReferrerPolicy(mozilla::net::RP_Default),
++    mMetaColorScheme(0),
+     mBlockAllMixedContent(false),
+     mBlockAllMixedContentPreloads(false),
+     mUpgradeInsecureRequests(false),
+diff --git a/dom/base/nsIDocument.h b/dom/base/nsIDocument.h
+index 49067dd9c0..64fb8aa41f 100644
+--- a/dom/base/nsIDocument.h
++++ b/dom/base/nsIDocument.h
+@@ -361,6 +361,16 @@ public:
+     return mReferrerPolicy;
+   }
+ 
++  uint8_t GetMetaColorScheme() const
++  {
++    return mMetaColorScheme;
++  }
++
++  void SetMetaColorScheme(uint8_t aColorScheme)
++  {
++    mMetaColorScheme = aColorScheme;
++  }
++
+   /**
+    * GetReferrerPolicy() for Document.webidl.
+    */
+@@ -2914,6 +2924,7 @@ protected:
+ 
+   bool mReferrerPolicySet;
+   ReferrerPolicyEnum mReferrerPolicy;
++  uint8_t mMetaColorScheme;
+ 
+   bool mBlockAllMixedContent;
+   bool mBlockAllMixedContentPreloads;
+diff --git a/dom/html/HTMLMetaElement.cpp b/dom/html/HTMLMetaElement.cpp
+index 2a07dad968..66dbdc75c6 100644
+--- a/dom/html/HTMLMetaElement.cpp
++++ b/dom/html/HTMLMetaElement.cpp
+@@ -11,6 +11,9 @@
+ #include "nsStyleConsts.h"
+ #include "nsIContentSecurityPolicy.h"
+ #include "nsIDOMDocument.h"
++#include "nsIPresShell.h"
++#include "nsPresContext.h"
++#include "nsWhitespaceTokenizer.h"
+ 
+ NS_IMPL_NS_NEW_HTML_ELEMENT(Meta)
+ 
+@@ -58,6 +61,94 @@ HTMLMetaElement::SetMetaReferrer(nsIDocument* aDocument)
+   return NS_OK;
+ }
+ 
++static bool
++ParseMetaColorSchemeContent(const nsAString& aContent, uint8_t& aOutScheme)
++{
++  nsWhitespaceTokenizer tokenizer(aContent);
++  uint8_t scheme = NS_STYLE_COLOR_SCHEME_NORMAL;
++  bool sawOnly = false;
++  bool onlyAfter = false;
++  uint32_t itemCount = 0;
++
++  while (tokenizer.hasMoreTokens()) {
++    const nsDependentSubstring token = tokenizer.nextToken();
++    if (token.LowerCaseEqualsLiteral("normal")) {
++      if (sawOnly || itemCount > 0 || tokenizer.hasMoreTokens()) {
++        return false;
++      }
++      aOutScheme = NS_STYLE_COLOR_SCHEME_NORMAL;
++      return true;
++    }
++    if (token.LowerCaseEqualsLiteral("only")) {
++      if (sawOnly) {
++        return false;
++      }
++      sawOnly = true;
++      if (itemCount > 0) {
++        onlyAfter = true;
++      }
++      continue;
++    }
++    if (onlyAfter) {
++      return false;
++    }
++    if (token.LowerCaseEqualsLiteral("light")) {
++      scheme |= NS_STYLE_COLOR_SCHEME_LIGHT;
++    } else if (token.LowerCaseEqualsLiteral("dark")) {
++      if (!(scheme & NS_STYLE_COLOR_SCHEME_LIGHT) &&
++          !(scheme & NS_STYLE_COLOR_SCHEME_DARK)) {
++        scheme |= NS_STYLE_COLOR_SCHEME_DARK_FIRST;
++      }
++      scheme |= NS_STYLE_COLOR_SCHEME_DARK;
++    }
++    ++itemCount;
++  }
++
++  if (itemCount == 0) {
++    return false;
++  }
++  if (sawOnly) {
++    scheme |= NS_STYLE_COLOR_SCHEME_ONLY;
++  }
++  aOutScheme = scheme;
++  return true;
++}
++
++static void
++RestyleForMetaColorScheme(nsIDocument* aDocument)
++{
++  nsIPresShell* shell = aDocument->GetShell();
++  if (!shell || shell->IsDestroying()) {
++    return;
++  }
++  if (nsPresContext* pc = shell->GetPresContext()) {
++    pc->RebuildAllStyleData(nsChangeHint(0), eRestyle_Subtree);
++  }
++}
++
++static void
++ApplyMetaColorScheme(HTMLMetaElement* aMeta, nsIDocument* aDocument)
++{
++  if (!aDocument ||
++      !aMeta->AttrValueIs(kNameSpaceID_None, nsGkAtoms::name,
++                          NS_LITERAL_STRING("color-scheme"), eIgnoreCase)) {
++    return;
++  }
++  uint8_t scheme = NS_STYLE_COLOR_SCHEME_NORMAL;
++  nsAutoString content;
++  if (aMeta->HasAttr(kNameSpaceID_None, nsGkAtoms::content) &&
++      NS_SUCCEEDED(aMeta->GetContent(content)) &&
++      !content.IsEmpty()) {
++    if (!ParseMetaColorSchemeContent(content, scheme)) {
++      return;
++    }
++  }
++  if (aDocument->GetMetaColorScheme() != scheme) {
++    aDocument->SetMetaColorScheme(scheme);
++    RestyleForMetaColorScheme(aDocument);
++  }
++}
++
+ nsresult
+ HTMLMetaElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
+                               const nsAttrValue* aValue,
+@@ -82,6 +173,7 @@ HTMLMetaElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
+     if (NS_WARN_IF(NS_FAILED(rv))) {
+       return rv;
+     }
++    ApplyMetaColorScheme(this, document);
+   }
+ 
+   return nsGenericHTMLElement::AfterSetAttr(aNameSpaceID, aName,
+@@ -143,6 +235,7 @@ HTMLMetaElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
+   if (NS_WARN_IF(NS_FAILED(rv))) {
+     return rv;
+   }
++  ApplyMetaColorScheme(this, aDocument);
+   CreateAndDispatchEvent(aDocument, NS_LITERAL_STRING("DOMMetaAdded"));
+   return rv;
+ }
+@@ -151,6 +244,13 @@ void
+ HTMLMetaElement::UnbindFromTree(bool aDeep, bool aNullParent)
+ {
+   nsCOMPtr<nsIDocument> oldDoc = GetUncomposedDoc();
++  if (oldDoc &&
++      AttrValueIs(kNameSpaceID_None, nsGkAtoms::name,
++                  NS_LITERAL_STRING("color-scheme"), eIgnoreCase) &&
++      oldDoc->GetMetaColorScheme() != NS_STYLE_COLOR_SCHEME_NORMAL) {
++    oldDoc->SetMetaColorScheme(NS_STYLE_COLOR_SCHEME_NORMAL);
++    RestyleForMetaColorScheme(oldDoc);
++  }
+   CreateAndDispatchEvent(oldDoc, NS_LITERAL_STRING("DOMMetaRemoved"));
+   nsGenericHTMLElement::UnbindFromTree(aDeep, aNullParent);
+ }
+-- 
+2.43.7
+
+
+From 0e790327400dda4036364b6befc09c882cbe75a0 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Sat, 5 Dec 2026 15:42:24 +0800
+Subject: [PATCH 3/5] Issue #3277 - Part 3: Add reftests for color-scheme
+
+---
+ .../css-parsing/color-scheme-ui-test.html     | 63 +++++++++++++++++++
+ .../css-parsing/meta-color-scheme-1-ref.html  | 17 +++++
+ .../css-parsing/meta-color-scheme-1.html      | 19 ++++++
+ .../css-parsing/meta-color-scheme-2.html      | 22 +++++++
+ layout/reftests/css-parsing/reftest.list      |  2 +
+ 5 files changed, 123 insertions(+)
+ create mode 100644 layout/reftests/css-parsing/color-scheme-ui-test.html
+ create mode 100644 layout/reftests/css-parsing/meta-color-scheme-1-ref.html
+ create mode 100644 layout/reftests/css-parsing/meta-color-scheme-1.html
+ create mode 100644 layout/reftests/css-parsing/meta-color-scheme-2.html
+
+diff --git a/layout/reftests/css-parsing/color-scheme-ui-test.html b/layout/reftests/css-parsing/color-scheme-ui-test.html
+new file mode 100644
+index 0000000000..d2c988b1a6
+--- /dev/null
++++ b/layout/reftests/css-parsing/color-scheme-ui-test.html
+@@ -0,0 +1,63 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>color-scheme UI Elements Test</title>
++<style>
++  :root {
++    color-scheme: light dark;
++  }
++  body {
++    font: 14px sans-serif;
++    margin: 16px;
++    display: grid;
++    grid-template-columns: repeat(3, 1fr);
++    gap: 16px;
++  }
++  section {
++    padding: 12px;
++    border: 2px solid light-dark(#999, #666);
++    background: light-dark(#fff, #1e1e1e);
++    color: light-dark(#111, #eee);
++  }
++  .auto { color-scheme: light dark; }
++  .light { color-scheme: light; }
++  .dark { color-scheme: dark; }
++  .scrollbox {
++    height: 80px;
++    overflow: scroll;
++    border: 1px solid light-dark(#ccc, #555);
++    padding: 6px;
++    margin: 8px 0;
++  }
++  .row { margin: 8px 0; }
++  a { color: light-dark(blue, #81d9fe); }
++</style>
++
++<script>
++const controls = `
++  <div class="row"><a href="#test">Sample link</a></div>
++  <div class="row"><input type="text" value="Text input"></div>
++  <div class="row"><input type="search" placeholder="Search…"></div>
++  <div class="row"><input type="number" value="42"></div>
++  <div class="row"><textarea rows="2">Textarea</textarea></div>
++  <div class="row">
++    <select>
++      <option>Option 1</option>
++      <option>Option 2</option>
++    </select>
++    <button type="button">Button</button>
++  </div>
++  <div class="row">
++    <label><input type="checkbox" checked> Check</label>
++    <label><input type="radio" name="r" checked> Radio</label>
++  </div>
++  <div class="row"><input type="range" value="60"></div>
++  <div class="row"><progress value="60" max="100"></progress> <meter value="0.7"></meter></div>
++  <div class="scrollbox">
++    Scrollable area<br>Line 2<br>Line 3<br>Line 4<br>Line 5<br>Line 6<br>Line 7<br>Line 8
++  </div>
++`;
++</script>
++
++<section class="auto"><h2>color-scheme: light dark</h2><script>document.write(controls);</script></section>
++<section class="light"><h2>color-scheme: light</h2><script>document.write(controls);</script></section>
++<section class="dark"><h2>color-scheme: dark</h2><script>document.write(controls);</script></section>
+diff --git a/layout/reftests/css-parsing/meta-color-scheme-1-ref.html b/layout/reftests/css-parsing/meta-color-scheme-1-ref.html
+new file mode 100644
+index 0000000000..2f2dc86423
+--- /dev/null
++++ b/layout/reftests/css-parsing/meta-color-scheme-1-ref.html
+@@ -0,0 +1,17 @@
++<!DOCTYPE html>
++<!-- Any copyright is dedicated to the Public Domain.
++   - http://creativecommons.org/publicdomain/zero/1.0/ -->
++<html>
++<head>
++<style>
++  .box {
++    width: 50px;
++    height: 50px;
++    background-color: green;
++  }
++</style>
++</head>
++<body>
++  <div class="box"></div>
++</body>
++</html>
+diff --git a/layout/reftests/css-parsing/meta-color-scheme-1.html b/layout/reftests/css-parsing/meta-color-scheme-1.html
+new file mode 100644
+index 0000000000..0ae0e2e6b1
+--- /dev/null
++++ b/layout/reftests/css-parsing/meta-color-scheme-1.html
+@@ -0,0 +1,19 @@
++<!DOCTYPE html>
++<!-- Any copyright is dedicated to the Public Domain.
++   - http://creativecommons.org/publicdomain/zero/1.0/ -->
++<html>
++<head>
++<meta name="color-scheme" content="dark">
++<style>
++  .box {
++    width: 50px;
++    height: 50px;
++    color-scheme: normal;
++    background-color: light-dark(red, green);
++  }
++</style>
++</head>
++<body>
++  <div class="box"></div>
++</body>
++</html>
+diff --git a/layout/reftests/css-parsing/meta-color-scheme-2.html b/layout/reftests/css-parsing/meta-color-scheme-2.html
+new file mode 100644
+index 0000000000..cdd39c5c9c
+--- /dev/null
++++ b/layout/reftests/css-parsing/meta-color-scheme-2.html
+@@ -0,0 +1,22 @@
++<!DOCTYPE html>
++<!-- Any copyright is dedicated to the Public Domain.
++   - http://creativecommons.org/publicdomain/zero/1.0/ -->
++<html>
++<head>
++<meta id="m" name="color-scheme" content="dark">
++<style>
++  .box {
++    width: 50px;
++    height: 50px;
++    color-scheme: normal;
++    background-color: light-dark(green, red);
++  }
++</style>
++</head>
++<body>
++  <div class="box"></div>
++  <script>
++    document.getElementById("m").remove();
++  </script>
++</body>
++</html>
+diff --git a/layout/reftests/css-parsing/reftest.list b/layout/reftests/css-parsing/reftest.list
+index 0044b6150e..ee092481a6 100644
+--- a/layout/reftests/css-parsing/reftest.list
++++ b/layout/reftests/css-parsing/reftest.list
+@@ -7,3 +7,5 @@
+ == invalid-font-face-descriptor-1.html invalid-font-face-descriptor-1-ref.html
+ == two-dash-identifiers.html two-dash-identifiers-ref.html
+ == supports-moz-bool-pref.html supports-moz-bool-pref-ref.html
++== meta-color-scheme-1.html meta-color-scheme-1-ref.html
++== meta-color-scheme-2.html meta-color-scheme-1-ref.html
+-- 
+2.43.7
+
+
+From eeef5e268eafe9e597c9172e68d1a579a72b1db6 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Sat, 5 Dec 2026 15:26:06 +0800
+Subject: [PATCH 4/5] Issue #3163 - Part 1: Implement CSS light-dark() function
+ for colors and images
+
+---
+ layout/style/nsCSSDataBlock.cpp |  8 +++
+ layout/style/nsCSSParser.cpp    | 86 +++++++++++++++++++++++++++++++++
+ layout/style/nsCSSValue.cpp     | 13 +++++
+ layout/style/nsCSSValue.h       |  1 +
+ layout/style/nsRuleNode.cpp     | 65 ++++++++++++++++++++++++-
+ 5 files changed, 172 insertions(+), 1 deletion(-)
+
+diff --git a/layout/style/nsCSSDataBlock.cpp b/layout/style/nsCSSDataBlock.cpp
+index c960d4329f..93798ad421 100644
+--- a/layout/style/nsCSSDataBlock.cpp
++++ b/layout/style/nsCSSDataBlock.cpp
+@@ -221,6 +221,14 @@ TryToStartImageLoad(const nsCSSValue& aValue, nsIDocument* aDocument,
+                     nsStyleContext* aContext, nsCSSPropertyID aProperty,
+                     bool aForTokenStream)
+ {
++  if (aValue.GetUnit() == eCSSUnit_LightDark) {
++    const nsCSSValue::Array* arr = aValue.GetArrayValue();
++    TryToStartImageLoad(arr->Item(0), aDocument, aContext, aProperty,
++                        aForTokenStream);
++    TryToStartImageLoad(arr->Item(1), aDocument, aContext, aProperty,
++                        aForTokenStream);
++    return;
++  }
+   if (aValue.GetUnit() == eCSSUnit_List) {
+     for (const nsCSSValueList* l = aValue.GetListValue(); l; l = l->mNext) {
+       TryToStartImageLoad(l->mValue, aDocument, aContext, aProperty,
+diff --git a/layout/style/nsCSSParser.cpp b/layout/style/nsCSSParser.cpp
+index 3a8c9ffcb2..0cc60f5bf1 100644
+--- a/layout/style/nsCSSParser.cpp
++++ b/layout/style/nsCSSParser.cpp
+@@ -1580,6 +1580,8 @@ protected:
+                       const nsCSSPropertyID aPropIDs[], int32_t aNumIDs);
+ 
+   CSSParseResult ParseColor(nsCSSValue& aValue);
++  CSSParseResult ParseLightDarkColor(nsCSSValue& aValue);
++  CSSParseResult ParseLightDarkImage(nsCSSValue& aValue, uint32_t aVariantMask);
+   CSSParseResult ParseColorMixPercentage(float& aWeight);
+ 
+   template<typename ComponentType>
+@@ -8503,6 +8505,66 @@ CSSParserImpl::ParseColorMixPercentage(float& aWeight)
+   return CSSParseResult::Ok;
+ }
+ 
++CSSParseResult
++CSSParserImpl::ParseLightDarkColor(nsCSSValue& aValue)
++{
++  nsCSSValue lightVal;
++  if (ParseColor(lightVal) != CSSParseResult::Ok) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  if (!ExpectSymbol(',', true)) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  nsCSSValue darkVal;
++  if (ParseColor(darkVal) != CSSParseResult::Ok) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  if (!ExpectSymbol(')', true)) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  RefPtr<nsCSSValue::Array> arr = nsCSSValue::Array::Create(2);
++  arr->Item(0) = lightVal;
++  arr->Item(1) = darkVal;
++  aValue.SetArrayValue(arr, eCSSUnit_LightDark);
++  return CSSParseResult::Ok;
++}
++
++CSSParseResult
++CSSParserImpl::ParseLightDarkImage(nsCSSValue& aValue, uint32_t aVariantMask)
++{
++  uint32_t imageMask =
++    (aVariantMask & (VARIANT_URL | VARIANT_GRADIENT |
++                     VARIANT_IMAGE_RECT | VARIANT_ELEMENT)) |
++    VARIANT_NONE;
++  nsCSSValue lightVal;
++  if (ParseVariant(lightVal, imageMask, nullptr) != CSSParseResult::Ok) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  if (!ExpectSymbol(',', true)) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  nsCSSValue darkVal;
++  if (ParseVariant(darkVal, imageMask, nullptr) != CSSParseResult::Ok) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  if (!ExpectSymbol(')', true)) {
++    SkipUntil(')');
++    return CSSParseResult::Error;
++  }
++  RefPtr<nsCSSValue::Array> arr = nsCSSValue::Array::Create(2);
++  arr->Item(0) = lightVal;
++  arr->Item(1) = darkVal;
++  aValue.SetArrayValue(arr, eCSSUnit_LightDark);
++  return CSSParseResult::Ok;
++}
++
+ CSSParseResult
+ CSSParserImpl::ParseColor(nsCSSValue& aValue)
+ {
+@@ -8558,6 +8620,9 @@ CSSParserImpl::ParseColor(nsCSSValue& aValue)
+       break;
+     case eCSSToken_Function: {
+       // check for color-mix function
++      if (mToken.mIdent.LowerCaseEqualsLiteral("light-dark")) {
++        return ParseLightDarkColor(aValue);
++      }
+       if (mToken.mIdent.LowerCaseEqualsLiteral("color-mix")) {
+         // parse color-mix function
+         if (!GetToken(true)) {
+@@ -10005,6 +10070,27 @@ CSSParserImpl::ParseVariant(nsCSSValue& aValue,
+     }
+     return CSSParseResult::Ok;
+   }
++  if (eCSSToken_Function == tk->mType &&
++      tk->mIdent.LowerCaseEqualsLiteral("light-dark")) {
++    bool allowColor = (aVariantMask & VARIANT_COLOR) != 0;
++    bool allowImage = (aVariantMask & (VARIANT_URL | VARIANT_GRADIENT |
++                                       VARIANT_IMAGE_RECT | VARIANT_ELEMENT)) != 0;
++    if (allowColor && allowImage) {
++      CSSParserInputState state;
++      SaveInputState(state);
++      if (ParseLightDarkColor(aValue) == CSSParseResult::Ok) {
++        return CSSParseResult::Ok;
++      }
++      RestoreSavedInputState(state);
++      return ParseLightDarkImage(aValue, aVariantMask);
++    }
++    if (allowColor) {
++      return ParseLightDarkColor(aValue);
++    }
++    if (allowImage) {
++      return ParseLightDarkImage(aValue, aVariantMask);
++    }
++  }
+   if ((aVariantMask & VARIANT_COLOR) != 0) {
+     if (mHashlessColorQuirk || // NONSTANDARD: Nav interprets 'xxyyzz' values even without '#' prefix
+         (eCSSToken_ID == tk->mType) ||
+diff --git a/layout/style/nsCSSValue.cpp b/layout/style/nsCSSValue.cpp
+index ec3f0ef2f8..9d9eb33433 100644
+--- a/layout/style/nsCSSValue.cpp
++++ b/layout/style/nsCSSValue.cpp
+@@ -1664,6 +1664,17 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
+   /* Although Function is backed by an Array, we'll handle it separately
+    * because it's a bit quirky.
+    */
++  else if (eCSSUnit_LightDark == unit) {
++    const nsCSSValue::Array* array = GetArrayValue();
++    MOZ_ASSERT(array->Count() == 2,
++               "light-dark() must have exactly 2 arguments.");
++    aResult.AppendLiteral("light-dark(");
++    array->Item(0).AppendToString(aProperty, aResult, aSerialization);
++    aResult.AppendLiteral(", ");
++    array->Item(1).AppendToString(aProperty, aResult, aSerialization);
++    aResult.Append(char16_t(')'));
++    return;
++  }
+   else if (eCSSUnit_Function == unit) {
+     const nsCSSValue::Array* array = GetArrayValue();
+     MOZ_ASSERT(array->Count() >= 1,
+@@ -2328,6 +2339,7 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
+     case eCSSUnit_Local_Font:   break;
+     case eCSSUnit_Font_Format:  break;
+     case eCSSUnit_Function:     break;
++    case eCSSUnit_LightDark:    break;
+     case eCSSUnit_Calc:         break;
+     case eCSSUnit_Calc_Plus:    break;
+     case eCSSUnit_Calc_Minus:   break;
+@@ -2470,6 +2482,7 @@ nsCSSValue::SizeOfExcludingThis(mozilla::MallocSizeOf aMallocSizeOf) const
+     case eCSSUnit_Steps:
+     case eCSSUnit_Symbols:
+     case eCSSUnit_Function:
++    case eCSSUnit_LightDark:
+     case eCSSUnit_Calc:
+     case eCSSUnit_Calc_Plus:
+     case eCSSUnit_Calc_Minus:
+diff --git a/layout/style/nsCSSValue.h b/layout/style/nsCSSValue.h
+index 027d6bc394..5f2a65c24e 100644
+--- a/layout/style/nsCSSValue.h
++++ b/layout/style/nsCSSValue.h
+@@ -460,6 +460,7 @@ enum nsCSSUnit {
+                                   //  parameters.  First elem of array is name,
+                                   //  an nsCSSKeyword as eCSSUnit_Enumerated,
+                                   //  the rest of the values are arguments.
++  eCSSUnit_LightDark    = 27,     // (nsCSSValue::Array*) light-dark(light, dark)
+ 
+   // The top level of a calc() expression is eCSSUnit_Calc.  All
+   // remaining eCSSUnit_Calc_* units only occur inside these toplevel
+diff --git a/layout/style/nsRuleNode.cpp b/layout/style/nsRuleNode.cpp
+index 5d0abd1212..8eca3cc9f1 100644
+--- a/layout/style/nsRuleNode.cpp
++++ b/layout/style/nsRuleNode.cpp
+@@ -1512,6 +1512,36 @@ MixColorsInOklch(css::OklchColor aColor1, float aAlpha1,
+     alpha);
+ }
+ 
++static bool
++IsDarkColorScheme(nsStyleContext* aContext, nsPresContext* aPresContext)
++{
++  uint8_t scheme = NS_STYLE_COLOR_SCHEME_NORMAL;
++  if (aContext) {
++    scheme = aContext->StyleVisibility()->mColorScheme;
++  }
++  if (scheme == NS_STYLE_COLOR_SCHEME_NORMAL && aPresContext &&
++      aPresContext->Document()) {
++    scheme = aPresContext->Document()->GetMetaColorScheme();
++  }
++
++  bool hasLight = (scheme & NS_STYLE_COLOR_SCHEME_LIGHT) != 0;
++  bool hasDark = (scheme & NS_STYLE_COLOR_SCHEME_DARK) != 0;
++  if (hasLight && hasDark) {
++    int32_t pref = Preferences::GetInt("browser.display.prefers_color_scheme", 1);
++    if (pref == 2) {
++      return true;
++    }
++    if (pref == 1) {
++      return false;
++    }
++    if (pref == 3) {
++      return Preferences::GetInt("ui.color_scheme", 1) == 2;
++    }
++    return (scheme & NS_STYLE_COLOR_SCHEME_DARK_FIRST) != 0;
++  }
++  return hasDark;
++}
++
+ static bool
+ SetColor(const nsCSSValue& aValue,
+          const nscolor aParentColor,
+@@ -1596,6 +1626,15 @@ SetColor(const nsCSSValue& aValue,
+     aResult = aParentColor;
+     result = true;
+     aConditions.SetUncacheable();
++  } else if (eCSSUnit_LightDark == unit) {
++    aConditions.SetUncacheable();
++    const nsCSSValue::Array* arr = aValue.GetArrayValue();
++    MOZ_ASSERT(arr && arr->Count() == 2,
++               "light-dark() must have exactly 2 arguments");
++    const nsCSSValue& chosen =
++      IsDarkColorScheme(aContext, aPresContext) ? arr->Item(1) : arr->Item(0);
++    result = SetColor(chosen, aParentColor, aPresContext, aContext,
++                      aResult, aConditions);
+   } else if (eCSSUnit_ColorMix == unit) {
+     const mozilla::css::ColorMixValue* colorMix = aValue.GetColorMixValue();
+     if (colorMix) {
+@@ -2034,6 +2073,21 @@ static void SetStyleImage(nsStyleContext* aStyleContext,
+     case eCSSUnit_Element:
+       aResult.SetElementId(aValue.GetStringBufferValue());
+       break;
++    case eCSSUnit_LightDark:
++    {
++      aConditions.SetUncacheable();
++      const nsCSSValue::Array* arr = aValue.GetArrayValue();
++      MOZ_ASSERT(arr && arr->Count() == 2,
++                 "light-dark() must have exactly 2 arguments");
++      const nsCSSValue& chosen =
++        IsDarkColorScheme(aStyleContext, aStyleContext->PresContext())
++          ? arr->Item(1)
++          : arr->Item(0);
++      if (chosen.GetUnit() != eCSSUnit_None) {
++        SetStyleImage(aStyleContext, chosen, aResult, aConditions);
++      }
++      break;
++    }
+     case eCSSUnit_Initial:
+     case eCSSUnit_Unset:
+     case eCSSUnit_Revert:
+@@ -9246,8 +9300,17 @@ nsRuleNode::ComputeListData(void* aStartStruct,
+       NS_NOTREACHED("Unexpected value unit");
+   }
+ 
+-  // list-style-image: url, none, inherit
++  // list-style-image: url, none, inherit, light-dark()
+   const nsCSSValue* imageValue = aRuleData->ValueForListStyleImage();
++  while (eCSSUnit_LightDark == imageValue->GetUnit()) {
++    conditions.SetUncacheable();
++    const nsCSSValue::Array* arr = imageValue->GetArrayValue();
++    MOZ_ASSERT(arr && arr->Count() == 2,
++               "light-dark() must have exactly 2 arguments");
++    imageValue = IsDarkColorScheme(aContext, mPresContext)
++                   ? &arr->Item(1)
++                   : &arr->Item(0);
++  }
+   if (eCSSUnit_Image == imageValue->GetUnit()) {
+     SetStyleImageRequest([&](nsStyleImageRequest* req) {
+       list->mListStyleImage = req;
+-- 
+2.43.7
+
+
+From 7d65a7fd73072b09ec00364978656323b7c5489a Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Sat, 5 Dec 2026 15:42:37 +0800
+Subject: [PATCH 5/5] Issue #3163 - Part 2: Add reftest for light-dark()
+
+---
+ .../css-parsing/light-dark-1-ref.html         | 33 +++++++++
+ layout/reftests/css-parsing/light-dark-1.html | 70 +++++++++++++++++++
+ layout/reftests/css-parsing/reftest.list      |  1 +
+ 3 files changed, 104 insertions(+)
+ create mode 100644 layout/reftests/css-parsing/light-dark-1-ref.html
+ create mode 100644 layout/reftests/css-parsing/light-dark-1.html
+
+diff --git a/layout/reftests/css-parsing/light-dark-1-ref.html b/layout/reftests/css-parsing/light-dark-1-ref.html
+new file mode 100644
+index 0000000000..45c80dd1bb
+--- /dev/null
++++ b/layout/reftests/css-parsing/light-dark-1-ref.html
+@@ -0,0 +1,33 @@
++<!DOCTYPE html>
++<!-- Any copyright is dedicated to the Public Domain.
++   - http://creativecommons.org/publicdomain/zero/1.0/ -->
++<html>
++<head>
++<style>
++  .box {
++    width: 50px;
++    height: 20px;
++    background-color: green;
++  }
++  ul {
++    margin: 0;
++    padding-left: 20px;
++    list-style-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='green'/></svg>");
++  }
++</style>
++</head>
++<body>
++  <div class="box"></div>
++  <div class="box"></div>
++  <div class="box"></div>
++  <div class="box"></div>
++  <div class="box"></div>
++  <ul><li></li></ul>
++  <div class="box"></div>
++  <div class="box"></div>
++  <div class="box"></div>
++  <div class="box"></div>
++  <div class="box"></div>
++  <ul><li></li></ul>
++</body>
++</html>
+diff --git a/layout/reftests/css-parsing/light-dark-1.html b/layout/reftests/css-parsing/light-dark-1.html
+new file mode 100644
+index 0000000000..f09cb3b80d
+--- /dev/null
++++ b/layout/reftests/css-parsing/light-dark-1.html
+@@ -0,0 +1,70 @@
++<!DOCTYPE html>
++<!-- Any copyright is dedicated to the Public Domain.
++   - http://creativecommons.org/publicdomain/zero/1.0/ -->
++<html>
++<head>
++<style>
++  :root {
++    --light-c: green;
++    --dark-c: green;
++  }
++  .box {
++    width: 50px;
++    height: 20px;
++  }
++  .light { color-scheme: light; }
++  .dark { color-scheme: dark; }
++
++  .t1 { background-color: light-dark(green, red); }
++  .t2 { background-color: light-dark(red, green); }
++  .t3 { background-color: light-dark(var(--light-c), red); }
++  .t4 { background-color: light-dark(red, var(--dark-c)); }
++  .t5 { background-color: light-dark(light-dark(green, red), red); }
++  .t6 { background-color: light-dark(red, light-dark(red, green)); }
++  .t7 { background-image: light-dark(linear-gradient(green, green), linear-gradient(red, red)); }
++  .t8 { background-image: light-dark(linear-gradient(red, red), linear-gradient(green, green)); }
++  .t9 {
++    background-color: green;
++    background-image: light-dark(linear-gradient(red, red), none);
++  }
++  .t10 {
++    background-color: green;
++    background-color: light-dark(red, url(nonexistent.png));
++  }
++  ul {
++    margin: 0;
++    padding-left: 20px;
++  }
++  .ls-light {
++    list-style-image: light-dark(
++      url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='green'/></svg>"),
++      url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='red'/></svg>")
++    );
++  }
++  .ls-dark {
++    list-style-image: light-dark(
++      url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='red'/></svg>"),
++      url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='green'/></svg>")
++    );
++  }
++</style>
++</head>
++<body>
++  <div class="light">
++    <div class="box t1"></div>
++    <div class="box t3"></div>
++    <div class="box t5"></div>
++    <div class="box t7"></div>
++    <div class="box t10"></div>
++    <ul class="ls-light"><li></li></ul>
++  </div>
++  <div class="dark">
++    <div class="box t2"></div>
++    <div class="box t4"></div>
++    <div class="box t6"></div>
++    <div class="box t8"></div>
++    <div class="box t9"></div>
++    <ul class="ls-dark"><li></li></ul>
++  </div>
++</body>
++</html>
+diff --git a/layout/reftests/css-parsing/reftest.list b/layout/reftests/css-parsing/reftest.list
+index ee092481a6..4d7192a72e 100644
+--- a/layout/reftests/css-parsing/reftest.list
++++ b/layout/reftests/css-parsing/reftest.list
+@@ -9,3 +9,4 @@
+ == supports-moz-bool-pref.html supports-moz-bool-pref-ref.html
+ == meta-color-scheme-1.html meta-color-scheme-1-ref.html
+ == meta-color-scheme-2.html meta-color-scheme-1-ref.html
++== light-dark-1.html light-dark-1-ref.html
+-- 
+2.43.7
+

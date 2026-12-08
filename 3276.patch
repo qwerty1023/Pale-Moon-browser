@@ -1,0 +1,218 @@
+From 9f07c81dda206955dd10aafa1c948aaea3631543 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Wed, 2 Dec 2026 23:00:19 +0800
+Subject: [PATCH 1/3] Issue #1765 - Follow-up: Restrict ParseColorComponent
+ calc() variant masks to number and percent
+
+---
+ layout/style/nsCSSParser.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/layout/style/nsCSSParser.cpp b/layout/style/nsCSSParser.cpp
+index 259efa2c53..2b13c78e9a 100644
+--- a/layout/style/nsCSSParser.cpp
++++ b/layout/style/nsCSSParser.cpp
+@@ -8813,7 +8813,7 @@ CSSParserImpl::ParseColorComponent(uint8_t& aComponent, Maybe<char> aSeparator)
+     value = mToken.mNumber;
+   } else if (IsCalcFunctionToken(mToken)) {
+     nsCSSValue aValue;
+-    if (!ParseCalc(aValue, VARIANT_LPN | VARIANT_CALC)) {
++    if (!ParseCalc(aValue, VARIANT_NUMBER)) {
+       return false;
+     }
+     ReduceNumberCalcOps ops;
+@@ -8849,7 +8849,7 @@ CSSParserImpl::ParseColorComponent(float& aComponent, Maybe<char> aSeparator)
+     value = mToken.mNumber;
+   } else if (IsCalcFunctionToken(mToken)) {
+     nsCSSValue aValue;
+-    if (!ParseCalc(aValue, VARIANT_LPN | VARIANT_CALC)) {
++    if (!ParseCalc(aValue, VARIANT_PERCENT)) {
+       return false;
+     }
+     ReducePercentageCalcOps ops;
+-- 
+2.43.7
+
+
+From 9820a8eab50ee20bc9cf761fe3afefbfe569a6c1 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Thu, 3 Dec 2026 00:13:59 +0800
+Subject: [PATCH 2/3] Issue #2828 - Follow-up: Fix @layer name parsing and
+ anonymous @layer serialization
+
+---
+ layout/style/nsCSSParser.cpp | 83 +++++++++++++++---------------------
+ layout/style/nsCSSRules.cpp  |  7 ++-
+ 2 files changed, 40 insertions(+), 50 deletions(-)
+
+diff --git a/layout/style/nsCSSParser.cpp b/layout/style/nsCSSParser.cpp
+index 2b13c78e9a..fee5679fc1 100644
+--- a/layout/style/nsCSSParser.cpp
++++ b/layout/style/nsCSSParser.cpp
+@@ -6292,66 +6292,53 @@ CSSParserImpl::ParseLayerRule(RuleAppendFunc aAppendFunc, void* aProcessData)
+   // followed by a "{", which indicates an anonymous layer.
+   bool isStatement = false;
+   if (tk->mType == eCSSToken_Ident) {
+-    name.Assign(tk->mIdent);
+-    path.AppendElement(tk->mIdent);
+-
+-    bool parsing = true;
+-    bool expectIdent = false;
+-    while (parsing) {
+-      if (!GetToken(true)) {
++    for (;;) {
++      if (tk->mType != eCSSToken_Ident || IsReservedLayerIdent(tk->mIdent)) {
+         return false;
+       }
++      name.Assign(tk->mIdent);
++      path.AppendElement(tk->mIdent);
+ 
+-      switch (tk->mType) {
+-        case eCSSToken_Symbol: {
+-          if ('.' == tk->mSymbol) {
+-            expectIdent = true;
+-            if (!name.IsEmpty()) {
+-              name.Append(tk->mSymbol);
+-              continue;
+-            }
+-            parsing = false;
+-            break;
+-          } else if (',' == tk->mSymbol || ';' == tk->mSymbol || '{' == tk->mSymbol) {
+-            if (expectIdent) {
+-              parsing = false;
+-              break;
+-            }
+-            nameList.AppendElement(name);
+-            pathList.AppendElement(path);
+-            if ('{' == tk->mSymbol) {
+-              if (nameList.Length() > 1) {
+-                return false;
+-              }
+-              parsing = false;
+-              break;
+-            } else if (';' == tk->mSymbol) {
+-              isStatement = true;
+-              parsing = false;
+-              break;
+-            }
+-            name.Truncate();
+-            path.Clear();
+-            expectIdent = true;
+-            continue;
++      while (GetToken(false)) {
++        if (tk->mType == eCSSToken_Symbol && '.' == tk->mSymbol) {
++          if (!GetToken(false) ||
++              tk->mType != eCSSToken_Ident ||
++              IsReservedLayerIdent(tk->mIdent)) {
++            return false;
+           }
+-        }
+-        case eCSSToken_Ident: {
+-          expectIdent = false;
++          name.Append('.');
+           name.Append(tk->mIdent);
+           path.AppendElement(tk->mIdent);
++        } else {
++          UngetToken();
+           break;
+         }
+-        default: {
++      }
++
++      nameList.AppendElement(name);
++      pathList.AppendElement(path);
++
++      if (!GetToken(true) || tk->mType != eCSSToken_Symbol) {
++        return false;
++      }
++      if ('{' == tk->mSymbol) {
++        if (nameList.Length() > 1) {
+           return false;
+         }
++        break;
++      } else if (';' == tk->mSymbol) {
++        isStatement = true;
++        break;
++      } else if (',' == tk->mSymbol) {
++        name.Truncate();
++        path.Clear();
++        if (!GetToken(true)) {
++          return false;
++        }
++      } else {
++        return false;
+       }
+     }
+-
+-    if (expectIdent) {
+-      UngetToken();
+-      return false;
+-    }
+   } else if (tk->mType == eCSSToken_Symbol) {
+     if ('{' != tk->mSymbol) {
+       UngetToken();
+diff --git a/layout/style/nsCSSRules.cpp b/layout/style/nsCSSRules.cpp
+index c4e063f6fa..0bda1f4159 100644
+--- a/layout/style/nsCSSRules.cpp
++++ b/layout/style/nsCSSRules.cpp
+@@ -3739,8 +3739,11 @@ CSSLayerBlockRule::Type() const
+ void
+ CSSLayerBlockRule::GetCssTextImpl(nsAString& aCssText) const
+ {
+-  aCssText.AssignLiteral("@layer ");
+-  aCssText.Append(mName);
++  aCssText.AssignLiteral("@layer");
++  if (!mName.IsEmpty()) {
++    aCssText.Append(' ');
++    aCssText.Append(mName);
++  }
+   css::GroupRule::AppendRulesToCssText(aCssText);
+ }
+ 
+-- 
+2.43.7
+
+
+From 32ebefb49436640344578deed915fcb62cabbe84 Mon Sep 17 00:00:00 2001
+From: Francis Dominic Fajardo <fajardo@duck.com>
+Date: Thu, 3 Dec 2026 00:14:07 +0800
+Subject: [PATCH 3/3] No issue - Narrow ParseCalcTerm variant mask for
+ dimension and percent units
+
+---
+ layout/style/nsCSSParser.cpp | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/layout/style/nsCSSParser.cpp b/layout/style/nsCSSParser.cpp
+index fee5679fc1..fcdf75c366 100644
+--- a/layout/style/nsCSSParser.cpp
++++ b/layout/style/nsCSSParser.cpp
+@@ -16238,12 +16238,19 @@ CSSParserImpl::ParseCalcTerm(nsCSSValue& aValue, uint32_t& aVariantMask)
+   }
+   // If we did the value parsing, we need to adjust aVariantMask to
+   // reflect which option we took (see above).
+-  if (aVariantMask & VARIANT_NUMBER) {
+-    if (aValue.GetUnit() == eCSSUnit_Number) {
+-      aVariantMask = VARIANT_NUMBER;
+-    } else {
+-      aVariantMask &= ~int32_t(VARIANT_NUMBER);
+-    }
++  nsCSSUnit unit = aValue.GetUnit();
++  if (unit == eCSSUnit_Number) {
++    aVariantMask = VARIANT_NUMBER;
++  } else if (aValue.IsAngularUnit()) {
++    aVariantMask = VARIANT_ANGLE;
++  } else if (aValue.IsTimeUnit()) {
++    aVariantMask = VARIANT_TIME;
++  } else if (aValue.IsFrequencyUnit()) {
++    aVariantMask = VARIANT_FREQUENCY;
++  } else if (unit == eCSSUnit_Percent && !(aVariantMask & VARIANT_LENGTH)) {
++    aVariantMask = VARIANT_PERCENT;
++  } else if (aVariantMask & VARIANT_NUMBER) {
++    aVariantMask &= ~int32_t(VARIANT_NUMBER);
+   }
+   return true;
+ }
+-- 
+2.43.7
+
