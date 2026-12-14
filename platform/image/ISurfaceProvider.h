@@ -27,7 +27,6 @@ namespace image {
 
 class CachedSurface;
 class DrawableSurface;
-class RasterImage;
 
 /**
  * An interface for objects which can either store a surface or dynamically
@@ -60,9 +59,6 @@ public:
   /// at least once. It does not guarantee that all of the frames are present,
   /// as the surface provider has the option to discard as it deems necessary.
   virtual bool IsFullyDecoded() const { return IsFinished(); }
-
-  virtual void RequestFullDecode(RasterImage* aImage) {}
-  virtual bool HasDecodeError() const { return false; }
 
   /// @return the number of bytes of memory this ISurfaceProvider is expected to
   /// require. Optimizations may result in lower real memory usage. Trivial
@@ -222,23 +218,11 @@ public:
     mProvider->Advance(aFrame);
   }
 
-  bool HasDecodeError() const
-  {
-    return mProvider ? mProvider->HasDecodeError()
-                     : (mDrawableRef && mDrawableRef->IsAborted());
-  }
-
-  void RequestFullDecode(RasterImage* aImage)
-  {
-    if (mProvider) {
-      mProvider->RequestFullDecode(aImage);
-    }
-  }
-
   bool IsFullyDecoded() const
   {
     if (!mProvider) {
-      return mDrawableRef && mDrawableRef->IsFinished();
+      MOZ_ASSERT_UNREACHABLE("Trying to check decoding state of a static DrawableSurface?");
+      return false;
     }
 
     return mProvider->IsFullyDecoded();

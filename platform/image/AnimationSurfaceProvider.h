@@ -12,7 +12,6 @@
 
 #include "FrameAnimator.h"
 #include "IDecodingTask.h"
-#include "mozilla/Atomics.h"
 #include "ISurfaceProvider.h"
 #include "AnimationFrameBuffer.h"
 
@@ -48,8 +47,6 @@ public:
 
   bool IsFinished() const override;
   bool IsFullyDecoded() const override;
-  bool HasDecodeError() const override { return mDecodeError; }
-  void RequestFullDecode(RasterImage* aImage) override;
   size_t LogicalSizeInBytes() const override;
   void AddSizeOfExcludingThis(MallocSizeOf aMallocSizeOf,
                               size_t& aHeapSizeOut,
@@ -95,9 +92,6 @@ private:
   bool CheckForNewFrameAtTerminalState();
 
   /// The image associated with our decoder.
-  Atomic<bool> mFullDecodeRequested;
-  Atomic<bool> mDecodeComplete;
-  Atomic<bool> mDecodeError;
   RefPtr<RasterImage> mImage;
 
   /// A mutex to protect mDecoder. Always taken before mFramesMutex.

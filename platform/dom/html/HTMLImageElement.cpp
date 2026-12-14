@@ -26,8 +26,6 @@
 #include "mozilla/dom/HTMLFormElement.h"
 #include "nsAttrValueOrString.h"
 #include "imgLoader.h"
-#include "Image.h"
-#include "mozilla/CycleCollectedJSContext.h"
 
 // Responsive images!
 #include "mozilla/dom/HTMLSourceElement.h"
@@ -76,7 +74,7 @@ namespace dom {
 // Calls LoadSelectedImage on host element unless it has been superseded or
 // canceled -- this is the synchronous section of "update the image data".
 // https://html.spec.whatwg.org/multipage/embedded-content.html#update-the-image-data
-class ImageLoadTask : public MicroTaskRunnable
+class ImageLoadTask : public Runnable
 {
 public:
   ImageLoadTask(HTMLImageElement *aElement, bool aAlwaysLoad)
@@ -87,13 +85,14 @@ public:
     mDocument->BlockOnload();
   }
 
-  void Run(AutoSlowOperation&) override
+  NS_IMETHOD Run() override
   {
     if (mElement->mPendingImageLoadTask == this) {
       mElement->mPendingImageLoadTask = nullptr;
       mElement->LoadSelectedImage(true, true, mAlwaysLoad);
     }
     mDocument->UnblockOnload(false);
+    return NS_OK;
   }
 
   bool AlwaysLoad() {
@@ -119,7 +118,6 @@ HTMLImageElement::HTMLImageElement(already_AddRefed<mozilla::dom::NodeInfo>& aNo
 
 HTMLImageElement::~HTMLImageElement()
 {
-  OnCurrentRequestChanged();
   DestroyImageLoadingContent();
 }
 
@@ -127,25 +125,14 @@ HTMLImageElement::~HTMLImageElement()
 NS_IMPL_ADDREF_INHERITED(HTMLImageElement, Element)
 NS_IMPL_RELEASE_INHERITED(HTMLImageElement, Element)
 
-NS_IMPL_CYCLE_COLLECTION_CLASS(HTMLImageElement)
-NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INHERITED(HTMLImageElement,
-                                                nsGenericHTMLElement)
-  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mResponsiveSelector)
-  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mDecodePromises)
-  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mDecodeDocument)
-NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
-NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN_INHERITED(HTMLImageElement,
-                                              nsGenericHTMLElement)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mResponsiveSelector)
-  // Unregister the raw activity observer before dropping its document.
-  tmp->OnCurrentRequestChanged();
-NS_IMPL_CYCLE_COLLECTION_UNLINK_END
+NS_IMPL_CYCLE_COLLECTION_INHERITED(HTMLImageElement,
+                                   nsGenericHTMLElement,
+                                   mResponsiveSelector)
 
 // QueryInterface implementation for HTMLImageElement
 NS_INTERFACE_TABLE_HEAD_CYCLE_COLLECTION_INHERITED(HTMLImageElement)
   NS_INTERFACE_TABLE_INHERITED(HTMLImageElement,
                                nsIDOMHTMLImageElement,
-                               nsIDocumentActivity,
                                nsIImageLoadingContent,
                                imgIOnloadBlocker,
                                imgINotificationObserver)
@@ -168,217 +155,6 @@ NS_IMPL_URI_ATTR(HTMLImageElement, Src, src)
 NS_IMPL_STRING_ATTR(HTMLImageElement, Srcset, srcset)
 NS_IMPL_STRING_ATTR(HTMLImageElement, UseMap, usemap)
 NS_IMPL_INT_ATTR(HTMLImageElement, Vspace, vspace)
-
-// decode() and image selection share the microtask queue, preserving their
-// order relative to promise reactions and author-queued microtasks.
-class ImageDecodeTask final : public MicroTaskRunnable
-{
-public:
-  ImageDecodeTask(HTMLImageElement* aElement, Promise* aPromise)
-    : mElement(aElement), mPromise(aPromise) {}
-  void Run(AutoSlowOperation&) override { mElement->StartDecode(mPromise); }
-private:
-  RefPtr<HTMLImageElement> mElement;
-  RefPtr<Promise> mPromise;
-};
-
-already_AddRefed<Promise>
-HTMLImageElement::Decode(ErrorResult& aError)
-{
-  RefPtr<Promise> promise = Promise::Create(OwnerDoc()->GetScopeObject(), aError);
-  if (aError.Failed()) {
-    return nullptr;
-  }
-  RefPtr<MicroTaskRunnable> task = new ImageDecodeTask(this, promise);
-  CycleCollectedJSContext::Get()->DispatchToMicroTask(task.forget());
-  return promise.forget();
-}
-
-bool
-HTMLImageElement::IsDecodeDocumentActive() const
-{
-  for (nsIDocument* doc = OwnerDoc(); doc; doc = doc->GetParentDocument()) {
-    if (!doc->IsCurrentActiveDocument()) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void
-HTMLImageElement::StartDecode(Promise* aPromise)
-{
-  uint32_t status = 0;
-  if (mCurrentRequest) {
-    mCurrentRequest->GetImageStatus(&status);
-  }
-  if (!IsDecodeDocumentActive() ||
-      (!mCurrentRequest && !mPendingImageLoadTask) ||
-      (status & imgIRequest::STATUS_ERROR)) {
-    aPromise->MaybeReject(NS_ERROR_DOM_ENCODING_NOT_SUPPORTED_ERR);
-    return;
-  }
-  if (!mDecodeDocument) {
-    mDecodeDocument = OwnerDoc();
-    mDecodeDocument->RegisterActivityObserver(
-      static_cast<nsIDocumentActivity*>(this));
-  }
-  if (mDecodePromises.IsEmpty()) {
-    // Keep detached images alive until their outstanding decode operations
-    // settle. Do not attach a promise rejection handler merely for lifetime
-    // management: that would suppress unhandled-rejection reporting.
-    AddRef();
-  }
-  mDecodePromises.AppendElement(aPromise);
-  // An initial request awaiting source selection is unavailable, not broken.
-  // Replacing it in the selection microtask rejects via a task, just like
-  // replacing any other current request.
-  if (mCurrentRequest) {
-    CheckDecode();
-  }
-}
-
-void
-HTMLImageElement::CheckDecode()
-{
-  if (mDecodePromises.IsEmpty()) {
-    return;
-  }
-  uint32_t status = 0;
-  if (mCurrentRequest) {
-    mCurrentRequest->GetImageStatus(&status);
-  }
-  if (!IsDecodeDocumentActive() || !mCurrentRequest ||
-      (status & imgIRequest::STATUS_ERROR)) {
-    FinishDecode(false);
-    return;
-  }
-  // In particular, never resolve an animation before its entire resource has
-  // arrived, even if a decoder has already produced its first frame.
-  if (!(status & imgIRequest::STATUS_LOAD_COMPLETE)) {
-    return;
-  }
-  if (!mDecodeImage) {
-    nsCOMPtr<imgIContainer> container;
-    mCurrentRequest->GetImage(getter_AddRefs(container));
-    if (!container) {
-      FinishDecode(false);
-      return;
-    }
-    mDecodeImage = static_cast<image::Image*>(container.get());
-    if (NS_FAILED(mDecodeImage->LockImage())) {
-      mDecodeImage = nullptr;
-      FinishDecode(false);
-      return;
-    }
-  }
-  bool complete = false;
-  nsresult rv = mDecodeImage->DecodeForImageElement(complete);
-  if (NS_FAILED(rv) || complete) {
-    FinishDecode(NS_SUCCEEDED(rv));
-  }
-}
-
-void
-HTMLImageElement::FinishDecode(bool aSuccess)
-{
-  nsTArray<RefPtr<Promise>> promises;
-  promises.SwapElements(mDecodePromises);
-  if (mDecodeDocument) {
-    mDecodeDocument->UnregisterActivityObserver(
-      static_cast<nsIDocumentActivity*>(this));
-    mDecodeDocument = nullptr;
-  }
-  if (!aSuccess) {
-    if (mDecodeRefreshDriver) {
-      mDecodeRefreshDriver->RemovePostRefreshObserver(this);
-      mDecodeRefreshDriver = nullptr;
-    }
-    if (mDecodeImage) {
-      mDecodeImage->UnlockImage();
-      mDecodeImage = nullptr;
-    }
-  }
-  RefPtr<HTMLImageElement> self = promises.IsEmpty() ? nullptr : this;
-  if (self) {
-    // Transfer the operation's self-reference to the settlement tasks.
-    Release();
-  }
-  if (aSuccess) {
-    mDecodePendingResolutions += promises.Length();
-  }
-  for (auto& promise : promises) {
-    NS_DispatchToMainThread(NS_NewRunnableFunction([self, promise, aSuccess]() {
-      if (aSuccess) {
-        MOZ_ASSERT(self->mDecodePendingResolutions > 0);
-        --self->mDecodePendingResolutions;
-        self->ScheduleDecodeImageUnlock();
-        promise->MaybeResolveWithUndefined();
-      } else {
-        promise->MaybeReject(NS_ERROR_DOM_ENCODING_NOT_SUPPORTED_ERR);
-      }
-    }));
-  }
-}
-
-void
-HTMLImageElement::ScheduleDecodeImageUnlock()
-{
-  if (!mDecodeImage || mDecodeRefreshDriver) {
-    return;
-  }
-  nsIPresShell* shell = OwnerDoc()->GetShell();
-  if (shell) {
-    mDecodeRefreshDriver = shell->GetPresContext()->RefreshDriver();
-    mDecodeRefreshDriver->AddPostRefreshObserver(this);
-  }
-}
-
-void
-HTMLImageElement::DidRefresh()
-{
-  // Promise reactions and animation-frame callbacks have now had a chance to
-  // insert the image and paint it. Normal image visibility tracking takes over.
-  if (mDecodePromises.IsEmpty() && !mDecodePendingResolutions) {
-    mDecodeRefreshDriver->RemovePostRefreshObserver(this);
-    mDecodeRefreshDriver = nullptr;
-    if (mDecodeImage) {
-      mDecodeImage->UnlockImage();
-      mDecodeImage = nullptr;
-    }
-  }
-}
-
-void
-HTMLImageElement::OnCurrentRequestChanged()
-{
-  FinishDecode(false);
-}
-
-void
-HTMLImageElement::NotifyOwnerDocumentActivityChanged()
-{
-  if (!IsDecodeDocumentActive() || !OwnerDoc()->IsActive() ||
-      !OwnerDoc()->IsVisible()) {
-    // Activity observers are enumerated without a snapshot. Defer unregistering
-    // ourselves until after that enumeration has finished.
-    RefPtr<HTMLImageElement> self = this;
-    NS_DispatchToMainThread(NS_NewRunnableFunction([self]() {
-      self->OnCurrentRequestChanged();
-    }));
-  }
-}
-
-NS_IMETHODIMP
-HTMLImageElement::Notify(imgIRequest* aRequest, int32_t aType,
-                         const nsIntRect* aData)
-{
-  nsresult rv = nsImageLoadingContent::Notify(aRequest, aType, aData);
-  if (aRequest == mCurrentRequest) {
-    CheckDecode();
-  }
-  return rv;
-}
 
 bool
 HTMLImageElement::IsInteractiveHTMLContent(bool aIgnoreTabindex) const
@@ -842,9 +618,7 @@ HTMLImageElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
     UpdateFormOwner();
   }
 
-  if (HaveSrcsetOrInPicture() ||
-      (!mCurrentRequest && !mPendingImageLoadTask &&
-       HasAttr(kNameSpaceID_None, nsGkAtoms::src))) {
+  if (HaveSrcsetOrInPicture()) {
     nsIDocument* doc = GetComposedDoc();
     if (doc && !mInDocResponsiveContent) {
       doc->AddResponsiveContent(this);
@@ -854,12 +628,7 @@ HTMLImageElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
     // Run selection algorithm when an img element is inserted into a document
     // in order to react to changes in the environment. See note of
     // https://html.spec.whatwg.org/multipage/embedded-content.html#img-environment-changes
-    // Insertion outside picture does not change a pending source selection.
-    // Preserve its position relative to an already queued decode microtask.
-    if (!mPendingImageLoadTask ||
-        (aParent && aParent->IsHTMLElement(nsGkAtoms::picture))) {
-      QueueImageLoadTask(false);
-    }
+    QueueImageLoadTask(false);
   } else if (!InResponsiveMode() &&
              HasAttr(kNameSpaceID_None, nsGkAtoms::src)) {
     // We skip loading when our attributes were set from parser land,
@@ -968,7 +737,6 @@ HTMLImageElement::IntrinsicState() const
 void
 HTMLImageElement::NodeInfoChanged()
 {
-  OnCurrentRequestChanged();
   // Resetting the last selected source if adoption steps are run.
   mLastSelectedSource = nullptr;
 }
@@ -1165,22 +933,11 @@ HTMLImageElement::QueueImageLoadTask(bool aAlwaysLoad)
   if (mPendingImageLoadTask) {
     alwaysLoad = alwaysLoad || mPendingImageLoadTask->AlwaysLoad();
   }
-  // The available-image fast path precedes the asynchronous selection steps.
-  if (aAlwaysLoad && !HaveSrcsetOrInPicture()) {
-    bool previousAnimationReset = mNewRequestsWillNeedAnimationReset;
-    mNewRequestsWillNeedAnimationReset = true;
-    nsresult rv = LoadSelectedImage(true, true, alwaysLoad, true);
-    mNewRequestsWillNeedAnimationReset = previousAnimationReset;
-    if (NS_SUCCEEDED(rv)) {
-      mPendingImageLoadTask = nullptr;
-      return;
-    }
-  }
   RefPtr<ImageLoadTask> task = new ImageLoadTask(this, alwaysLoad);
   // The task checks this to determine if it was the last
   // queued event, and so earlier tasks are implicitly canceled.
   mPendingImageLoadTask = task;
-  CycleCollectedJSContext::Get()->DispatchToMicroTask(task.forget());
+  nsContentUtils::RunInStableState(task.forget());
 }
 
 bool
@@ -1197,19 +954,12 @@ HTMLImageElement::HaveSrcsetOrInPicture()
 bool
 HTMLImageElement::InResponsiveMode()
 {
-  // All images use the microtask-based selection algorithm. decode() must
-  // observe the same ordering for src, srcset, and picture sources.
-  return true;
-}
-
-static int32_t
-ImageRequestCORSMode(CORSMode aMode)
-{
-  switch (aMode) {
-    case CORS_ANONYMOUS: return imgIRequest::CORS_ANONYMOUS;
-    case CORS_USE_CREDENTIALS: return imgIRequest::CORS_USE_CREDENTIALS;
-    default: return imgIRequest::CORS_NONE;
-  }
+  // When we lose srcset or leave a <picture> element, the fallback to img.src
+  // will happen from the microtask, and we should behave responsively in the
+  // interim
+  return mResponsiveSelector ||
+         mPendingImageLoadTask ||
+         HaveSrcsetOrInPicture();
 }
 
 bool
@@ -1220,44 +970,13 @@ HTMLImageElement::SelectedSourceMatchesLast(nsIURI* aSelectedSource, double aSel
   if (!mLastSelectedSource || !aSelectedSource) {
     return false;
   }
-  uint32_t status = 0;
-  if (mCurrentRequest) {
-    mCurrentRequest->GetImageStatus(&status);
-    if (status & imgIRequest::STATUS_ERROR) {
-      return false;
-    }
-  }
-  int32_t corsMode = imgIRequest::CORS_NONE;
-  if (mCurrentRequest &&
-      (NS_FAILED(mCurrentRequest->GetCORSMode(&corsMode)) ||
-       corsMode != ImageRequestCORSMode(GetCORSMode()))) {
-    return false;
-  }
   bool equal = false;
   return NS_SUCCEEDED(mLastSelectedSource->Equals(aSelectedSource, &equal)) && equal &&
       aSelectedDensity == mCurrentDensity;
 }
 
-bool
-HTMLImageElement::IsSelectedImageAvailable(nsIURI* aURI, nsIPrincipal* aPrincipal)
-{
-  imgLoader* loader = nsContentUtils::GetImgLoaderForDocument(OwnerDoc());
-  if (!loader) {
-    return false;
-  }
-  net::ReferrerPolicy policy = GetImageReferrerPolicy();
-  if (policy == net::RP_Unset) {
-    policy = OwnerDoc()->GetReferrerPolicy();
-  }
-  return loader->IsImageAvailable(aURI, this,
-    aPrincipal ? aPrincipal : NodePrincipal(), ImageRequestCORSMode(GetCORSMode()), policy,
-    HaveSrcsetOrInPicture() ? nsIContentPolicy::TYPE_IMAGESET
-                           : nsIContentPolicy::TYPE_INTERNAL_IMAGE);
-}
-
 nsresult
-HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad,
-                                    bool aOnlyIfAvailable)
+HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad)
 {
   nsresult rv = NS_ERROR_FAILURE;
 
@@ -1265,7 +984,7 @@ HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad,
     // In responsive mode we generally want to re-run the full
     // selection algorithm whenever starting a new load, per
     // spec. This also causes us to re-resolve the URI as appropriate.
-    if (!UpdateResponsiveSource() && !aAlwaysLoad && mCurrentRequest) {
+    if (!UpdateResponsiveSource() && !aAlwaysLoad) {
       return NS_OK;
     }
   }
@@ -1277,13 +996,8 @@ HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad,
     nsCOMPtr<nsIPrincipal> triggeringPrincipal = mResponsiveSelector->GetSelectedImageTriggeringPrincipal();
     selectedSource = url;
     currentDensity = mResponsiveSelector->GetSelectedImageDensity();
-    if (!aOnlyIfAvailable &&
-        (!aAlwaysLoad || (HaveSize(mCurrentRequest) && !mPendingRequest)) &&
-        SelectedSourceMatchesLast(selectedSource, currentDensity)) {
+    if (!aAlwaysLoad && SelectedSourceMatchesLast(selectedSource, currentDensity)) {
       return NS_OK;
-    }
-    if (aOnlyIfAvailable && !IsSelectedImageAvailable(url, triggeringPrincipal)) {
-      return NS_ERROR_NOT_AVAILABLE;
     }
     if (url) {
       rv = LoadImage(url, aForce, aNotify, eImageLoadType_Imageset, triggeringPrincipal);
@@ -1291,25 +1005,15 @@ HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad,
   } else {
     nsAutoString src;
     if (!GetAttr(kNameSpaceID_None, nsGkAtoms::src, src)) {
-      if (aOnlyIfAvailable) {
-        return NS_ERROR_NOT_AVAILABLE;
-      }
       CancelImageRequests(aNotify);
       rv = NS_OK;
     } else {
       nsIDocument* doc = GetOurOwnerDoc();
       if (doc) {
         StringToURI(src, doc, getter_AddRefs(selectedSource));
-        if (!aOnlyIfAvailable &&
-            (!aAlwaysLoad || (HaveSize(mCurrentRequest) && !mPendingRequest)) &&
-            SelectedSourceMatchesLast(selectedSource, currentDensity)) {
+        if (!aAlwaysLoad && SelectedSourceMatchesLast(selectedSource, currentDensity)) {
           return NS_OK;
         }
-      }
-
-      if (aOnlyIfAvailable &&
-          !IsSelectedImageAvailable(selectedSource, mSrcTriggeringPrincipal)) {
-        return NS_ERROR_NOT_AVAILABLE;
       }
 
       // If we have a srcset attribute or are in a <picture> element,

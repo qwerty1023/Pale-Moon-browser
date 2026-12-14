@@ -53,8 +53,6 @@ public:
   nsImageLoadingContent();
   virtual ~nsImageLoadingContent();
 
-  virtual void OnCurrentRequestChanged() {}
-
   NS_DECL_IMGINOTIFICATIONOBSERVER
   NS_DECL_NSIIMAGELOADINGCONTENT
   NS_DECL_IMGIONLOADBLOCKER
