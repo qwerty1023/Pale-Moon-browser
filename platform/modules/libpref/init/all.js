@@ -2497,6 +2497,7 @@ pref("layout.css.transition.enabled", true);
 
 // Is support for CSS Filters enabled?
 pref("layout.css.filters.enabled", true);
+pref("layout.css.backdrop-filter.enabled", true);
 
 // Is support for scrollbar-width property enabled?
 pref("layout.css.scrollbar-width.enabled", true);
@@ -2677,6 +2678,12 @@ pref("layout.css.container-queries.enabled", true);
 
 // Is support for basic CSS nesting lowering enabled?
 pref("layout.css.nesting.enabled", true);
+
+// Should getComputedStyle return serialized values for shorthand properties?
+pref("layout.css.computed-style.shorthands", true);
+
+// Should getComputedStyle resolve and enumerate logical longhand properties?
+pref("layout.css.computed-style.logical-properties", true);
 
 // Should rules in imported style sheets be added based on the order
 // of appearance of their respective @import rules in the parent

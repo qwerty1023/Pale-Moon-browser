@@ -145,6 +145,8 @@ private:
   void UpdateCurrentStyleSources(bool aNeedsLayoutFlush);
   void ClearCurrentStyleSources();
 
+  void GetShorthandPropertyValue(nsCSSPropertyID aProp, nsAString& aReturn);
+
   // Helper functions called by UpdateCurrentStyleSources.
   void ClearStyleContext();
   void SetResolvedStyleContext(RefPtr<nsStyleContext>&& aContext);
@@ -590,6 +592,8 @@ private:
 
   already_AddRefed<CSSValue> DoGetClipPath();
   already_AddRefed<CSSValue> DoGetFilter();
+  already_AddRefed<CSSValue> DoGetBackdropFilter();
+  already_AddRefed<CSSValue> GetFilterValue(const nsTArray<nsStyleFilter>& aFilters);
   already_AddRefed<CSSValue> DoGetMaskType();
   already_AddRefed<CSSValue> DoGetPaintOrder();
 
