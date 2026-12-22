@@ -454,6 +454,7 @@ nsComputedDOMStyle::GetPropertyValue(const nsAString& aPropertyName,
     nsCSSPropertyID prop =
       nsCSSProps::LookupProperty(aPropertyName, CSSEnabledState::eForAllContent);
     if (prop != eCSSProperty_UNKNOWN &&
+        prop < eCSSProperty_COUNT &&
         nsCSSProps::PropHasFlags(prop, CSS_PROPERTY_IS_ALIAS)) {
       const nsCSSPropertyID* subprops = nsCSSProps::SubpropertyEntryFor(prop);
       MOZ_ASSERT(subprops[1] == eCSSProperty_UNKNOWN,
@@ -462,7 +463,7 @@ nsComputedDOMStyle::GetPropertyValue(const nsAString& aPropertyName,
     }
     if (prop != eCSSProperty_UNKNOWN &&
         prop != eCSSProperty_all &&
-        nsCSSProps::IsShorthand(prop)) {
+        nsCSSProps::IsRealShorthand(prop)) {
       GetShorthandPropertyValue(prop, aReturn);
     }
   }
